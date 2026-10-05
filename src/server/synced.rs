@@ -311,6 +311,10 @@ pub fn pending_json(state: &AppState) -> Value {
 			"connected": plugin.is_some(),
 			"name": plugin.as_ref().map(|(name, _)| name.clone()),
 			"transport": plugin.as_ref().map(|(_, transport)| *transport),
+			// The address the WS plugin connected from: the CLI resolves the
+			// Studio process that owns it, to tell that Studio's capture files
+			// from any other Studio's
+			"peer": state.ws.plugin_peer().map(|peer| peer.to_string()),
 			// Only the WS transport carries the accounting below
 			"tracked": mark.is_some(),
 		},

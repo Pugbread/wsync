@@ -421,8 +421,9 @@ impl PlaytestRun {
 
 		// Media a playscript asks for lands in Roblox's capture directory and is
 		// deleted seconds later, so collection has to run for the whole session
-		// rather than be fetched afterwards
-		let collector = capture::MediaCollector::start();
+		// rather than be fetched afterwards. A collector that cannot start is
+		// reported only if the playscript captures something
+		let collector = capture::MediaCollector::start(&client);
 
 		// Client failures seen on the stream, for a terminal that must repeat
 		// them; `shown` is the subset whose full text already streamed as
@@ -514,26 +515,29 @@ impl PlaytestRun {
 	/// A failure here is reported and never fails the run: the playscript's own
 	/// result is the outcome that matters, and losing a screenshot should not
 	/// turn a passing session into a failing one.
-	fn collect_media(&self, collector: Option<&capture::MediaCollector>, record: &Value) {
+	fn collect_media(&self, collector: Result<&capture::MediaCollector, &anyhow::Error>, record: &Value) {
 		let name = record.get("name").and_then(Value::as_str).unwrap_or("capture");
-		let extension = match record.get("media").and_then(Value::as_str) {
-			Some("mp4") => "mp4",
-			_ => "png",
+		let media = match record.get("media").and_then(Value::as_str) {
+			Some("mp4") => capture::Media::Mp4,
+			_ => capture::Media::Png,
 		};
 
-		let Some(collector) = collector else {
-			wsync_warn!("`{name}` was captured but this platform has no known Roblox capture directory");
+		let collector = match collector {
+			Ok(collector) => collector,
+			Err(err) => {
+				wsync_warn!("`{name}` was captured but cannot be collected: {err:#}");
 
-			return;
+				return;
+			}
 		};
 
-		match collector.save_next(&self.capture_dir, name, extension) {
+		match collector.save_next(&self.capture_dir, name, media) {
 			Ok(path) => {
 				if !self.raw && self.quiet == 0 {
 					print_line(&format!("  saved {}", path.display().to_string().bold()));
 				}
 			}
-			Err(err) => wsync_warn!("Failed to save the capture `{name}`: {err}"),
+			Err(err) => wsync_warn!("Failed to save the capture `{name}`: {err:#}"),
 		}
 	}
 

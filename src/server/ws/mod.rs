@@ -1,13 +1,13 @@
 use axum::{
 	extract::{
 		ws::{Message as WsMessage, WebSocket},
-		State, WebSocketUpgrade,
+		ConnectInfo, State, WebSocketUpgrade,
 	},
 	response::Response,
 };
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use log::{debug, trace, warn};
-use std::{sync::Arc, thread, time::Instant};
+use std::{net::SocketAddr, sync::Arc, thread, time::Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
@@ -23,14 +23,22 @@ pub mod state;
 use frames::{shutdown, ClientHello, ClientRole, Event, Incoming, ServerFrame, ServerHello};
 use state::{ClaimError, CloseReason, WsState};
 
-/// `GET /ws` — protocol v1's realtime channel (Design §5.3)
-pub async fn handler(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+/// `GET /ws` — protocol v1's realtime channel (Design §5.3). The peer address
+/// is optional only so a router served without connect info still accepts
+/// plugins; the daemon's own server always provides it
+pub async fn handler(
+	State(state): State<AppState>,
+	peer: Option<ConnectInfo<SocketAddr>>,
+	upgrade: WebSocketUpgrade,
+) -> Response {
 	trace!("Received request: ws upgrade");
 
-	upgrade.on_upgrade(move |socket| connection(state, socket))
+	let peer = peer.map(|ConnectInfo(peer)| peer);
+
+	upgrade.on_upgrade(move |socket| connection(state, socket, peer))
 }
 
-async fn connection(state: AppState, mut socket: WebSocket) {
+async fn connection(state: AppState, mut socket: WebSocket, peer: Option<SocketAddr>) {
 	// Every connect has a deadline: the client must deliver its hello frame
 	// before the daemon commits any resources to it
 	let hello = match tokio::time::timeout(WS_HELLO_DEADLINE, read_text(&mut socket)).await {
@@ -63,7 +71,7 @@ async fn connection(state: AppState, mut socket: WebSocket) {
 	);
 
 	match hello.role {
-		ClientRole::Plugin => plugin_connection(state, socket, hello).await,
+		ClientRole::Plugin => plugin_connection(state, socket, hello, peer).await,
 		ClientRole::Agent | ClientRole::Watch | ClientRole::App => watcher_connection(state, socket, hello).await,
 	}
 }
@@ -136,7 +144,7 @@ fn journal(state: &AppState, note: &str) {
 	}
 }
 
-async fn plugin_connection(state: AppState, mut socket: WebSocket, hello: ClientHello) {
+async fn plugin_connection(state: AppState, mut socket: WebSocket, hello: ClientHello, peer: Option<SocketAddr>) {
 	let core = state.core.clone();
 	let queue = core.queue();
 	let ws = state.ws.clone();
@@ -158,7 +166,7 @@ async fn plugin_connection(state: AppState, mut socket: WebSocket, hello: Client
 	let (frames_tx, mut frames_rx) = mpsc::channel::<String>(WS_PLUGIN_QUEUE);
 	let (close_tx, mut close_rx) = watch::channel::<Option<CloseReason>>(None);
 
-	if let Err(err) = ws.claim_ws_plugin(&queue, queue_id, &hello.name, frames_tx.clone(), close_tx.clone()) {
+	if let Err(err) = ws.claim_ws_plugin(&queue, queue_id, &hello.name, frames_tx.clone(), close_tx.clone(), peer) {
 		queue.unsubscribe(queue_id).ok();
 
 		let existing = match err {

@@ -1,6 +1,7 @@
 use log::{debug, warn};
 use std::{
 	collections::HashMap,
+	net::SocketAddr,
 	sync::{
 		atomic::{AtomicU32, AtomicU64, Ordering},
 		Arc, Mutex,
@@ -36,6 +37,9 @@ pub enum PluginTransport {
 	Ws {
 		frames: mpsc::Sender<String>,
 		close: CloseSignal,
+		/// The address the plugin connected from — the Studio end of the
+		/// socket, which the CLI maps back to the Studio process
+		peer: Option<SocketAddr>,
 	},
 	LongPoll {
 		last_seen: Instant,
@@ -136,6 +140,7 @@ impl WsState {
 		name: &str,
 		frames: mpsc::Sender<String>,
 		close: CloseSignal,
+		peer: Option<SocketAddr>,
 	) -> Result<(), ClaimError> {
 		let mut slot = lock!(self.plugin);
 
@@ -148,7 +153,7 @@ impl WsState {
 		*slot = Some(PluginConn {
 			queue_id,
 			name: name.to_owned(),
-			transport: PluginTransport::Ws { frames, close },
+			transport: PluginTransport::Ws { frames, close, peer },
 		});
 
 		Ok(())
@@ -210,6 +215,18 @@ impl WsState {
 		let slot = lock!(self.plugin);
 
 		slot.as_ref().map(|conn| (conn.name.clone(), conn.transport_name()))
+	}
+
+	/// The address the connected WS plugin's socket comes from. `None`
+	/// without a plugin or for the long-poll transport, which holds no socket
+	pub fn plugin_peer(&self) -> Option<SocketAddr> {
+		match &*lock!(self.plugin) {
+			Some(PluginConn {
+				transport: PluginTransport::Ws { peer, .. },
+				..
+			}) => *peer,
+			_ => None,
+		}
 	}
 
 	/// The core-queue listener id of the connected WS plugin (`wait-synced`

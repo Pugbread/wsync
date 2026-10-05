@@ -9,7 +9,7 @@ use derive_from_one::FromOne;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::{
-	net::{TcpListener, ToSocketAddrs},
+	net::{SocketAddr, TcpListener, ToSocketAddrs},
 	path::PathBuf,
 	sync::Arc,
 	time::Duration,
@@ -429,7 +429,11 @@ impl Server {
 		};
 
 		tokio::select! {
-			result = axum::serve(listener, app).with_graceful_shutdown(graceful) => result?,
+			// Connect info carries each connection's peer address: the WS
+			// handler records the plugin's, so the CLI can find the Studio
+			// process on the other end of it (capture-file attribution)
+			result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.with_graceful_shutdown(graceful) => result?,
 			_ = force_exit => debug!("Forced server loop exit after shutdown drain timeout"),
 		}
 

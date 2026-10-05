@@ -24,6 +24,7 @@ mod search;
 mod session;
 mod snapshot;
 mod source;
+mod studio_process;
 mod sync;
 mod transfer;
 mod transmit;
