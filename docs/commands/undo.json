@@ -9,6 +9,6 @@
   ],
   "notes": [
     "Drives Studio's own undo stack — the same history as Ctrl+Z in Studio — so it can reverse the user's own edits, not only WSync's. Say what you are about to undo before you undo it.",
-    "A completed bulk disk-to-Studio pull is one recording, so one undo reverses the whole pull."
+    "Every WSync write (`set`, `new`, `rm`, `mv`, the attribute and tag commands, `call`) is its own change-history entry, so one undo right after it reverses exactly that write. A completed bulk disk-to-Studio pull is one recording, so one undo reverses the whole pull."
   ]
 }

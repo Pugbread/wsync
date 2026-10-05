@@ -1153,3 +1153,48 @@ fn workflow_playtest_timeout_carries_client_failures() {
 		"the step's error response must carry the client failure and its traceback: {outcome}"
 	);
 }
+
+/// The PlayClient runtime answers `playtest ui` with `items` (and `count`);
+/// the CLI printed `elements`, so every listing read "0 element(s)"
+#[test]
+fn ui_lists_the_records_the_runtime_answers_with() {
+	let daemon = start_daemon(None);
+
+	let _journal = spawn_cli_plugin(
+		&daemon,
+		"ui-items",
+		Arc::new(|op, _args| match op {
+			"playtest_ui" => CliAnswer::Value(json!({
+				"items": [
+					{ "class": "ScreenGui", "path": "Players/p/PlayerGui/Menu", "visible": true },
+					{ "class": "TextButton", "path": "Players/p/PlayerGui/Menu/Play", "text": "Play", "visible": true },
+				],
+				"count": 2,
+				"truncated": false,
+			})),
+			_ => CliAnswer::Failure("UNKNOWN_OP", "the fake plugin does not implement this op"),
+		}),
+	);
+
+	let sandbox = CliSandbox::new();
+	let project = daemon.root.to_string_lossy().into_owned();
+	let port = daemon.port.to_string();
+
+	let output = sandbox.run(&[
+		"playtest",
+		"ui",
+		"--context",
+		"client:1",
+		"--project",
+		&project,
+		"--port",
+		&port,
+	]);
+
+	assert!(output.status.success(), "{}", cli_stderr(&output));
+
+	let stdout = cli_stdout(&output);
+
+	assert!(stdout.contains("2 element(s)"), "{stdout}");
+	assert!(stdout.contains("Players/p/PlayerGui/Menu/Play"), "{stdout}");
+}

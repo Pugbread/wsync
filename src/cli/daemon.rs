@@ -582,6 +582,9 @@ impl Start {
 			self.managed_by
 		));
 
+		// Serving: the plugin reads MeshPart mesh models
+		crate::middleware::enable_mesh_models();
+
 		let core = match crate::core::Core::new(project, true) {
 			Ok(core) => Arc::new(core),
 			Err(err) => {

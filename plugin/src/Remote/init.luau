@@ -11,6 +11,14 @@
 --   {"type":"response","request_id":<u32>,"ok":false,
 --    "error":{"code":…,"message":…},"meta":{…}}
 --
+-- Every write op is its own Studio change-history entry: right before its
+-- first mutation a handler calls `ctx.change()`, which opens one named
+-- ChangeHistoryService recording (unless an explicit transaction already
+-- records everything), and the dispatch always commits it, never cancels:
+-- cancelling, even an empty recording, would revert every unrecorded change
+-- still pending in the place. So one `undo` reverts exactly one WSync write,
+-- never the user's own edits made around it.
+--
 -- Mutating ops additionally stamp their meta with `mutation: true` and a
 -- compact `audit` object (`{op, target, class?, prop?, to?, count?}` —
 -- WriteRules.shapeAudit) that the daemon appends to `writes.log`
@@ -124,12 +132,28 @@ function Remote.dispatch(op: any, args: any): DispatchResult
 	-- error responses after a partial batch or a post-write crash).
 	local auditData: { [string]: any }? = nil
 
+	-- The op's own change-history recording, opened lazily by `ctx.change`
+	local recordingId: string? = nil
+	local changeStarted = false
+
 	local context = {
 		protocol = Remote.PROTOCOL,
 		pluginVersion = pluginVersion,
 		ops = Handlers,
 		audit = function(data: { [string]: any })
 			auditData = data
+		end,
+		change = function()
+			if changeStarted then
+				return
+			end
+
+			changeStarted = true
+
+			-- An open transaction already makes its writes one undo
+			if not History.isTransactionOpen() then
+				recordingId = History.tryBeginBatchRecording(`WSync: {opName}`)
+			end
 		end,
 	}
 
@@ -149,6 +173,12 @@ function Remote.dispatch(op: any, args: any): DispatchResult
 	local ok, result = xpcall(handler, function(caught)
 		return caught
 	end, args, context)
+
+	-- Committed whether the op succeeded or not: what it changed before
+	-- failing is still one undo
+	if recordingId ~= nil then
+		History.finishBatchRecording(recordingId, true)
+	end
 
 	if ok then
 		return {

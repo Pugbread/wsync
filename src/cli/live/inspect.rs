@@ -227,7 +227,24 @@ impl Tree {
 		}
 
 		if value.get("truncated").and_then(Value::as_bool) == Some(true) {
-			wsync_warn!("The tree was truncated — lower --depth or start from a narrower path");
+			let by_depth = value.get("depthLimited").and_then(Value::as_bool) == Some(true);
+			let by_nodes = value.get("nodeLimited").and_then(Value::as_bool) == Some(true);
+
+			match (by_depth, by_nodes) {
+				(true, false) => wsync_warn!(
+					"Branches deeper than --depth were cut off (marked …truncated) — raise --depth to see them"
+				),
+				(false, true) => wsync_warn!(
+					"The tree hit the plugin's node limit — start from a narrower path or lower --depth"
+				),
+				(true, true) => wsync_warn!(
+					"The tree hit both --depth and the plugin's node limit — start from a narrower path, then raise --depth"
+				),
+				// An older plugin reports no reason
+				(false, false) => wsync_warn!(
+					"The tree was truncated by --depth or the plugin's node limit — raise --depth to see deeper branches, or start from a narrower path"
+				),
+			}
 		}
 
 		Ok(())

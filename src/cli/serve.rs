@@ -115,6 +115,9 @@ impl Serve {
 			}
 		}
 
+		// Serving: the plugin reads MeshPart mesh models
+		crate::middleware::enable_mesh_models();
+
 		let core = Core::new(project, true)?;
 		let host = self.host.unwrap_or(core.host().unwrap_or(config.host.clone()));
 		let mut port = self.port.unwrap_or(core.port().unwrap_or(config.port));

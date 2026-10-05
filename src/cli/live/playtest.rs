@@ -1702,8 +1702,13 @@ impl PlaytestUi {
 			return Ok(());
 		}
 
+		// The PlayClient runtime answers `items`; `elements` is accepted too
 		let empty = Vec::new();
-		let elements = value.get("elements").and_then(Value::as_array).unwrap_or(&empty);
+		let elements = value
+			.get("items")
+			.or_else(|| value.get("elements"))
+			.and_then(Value::as_array)
+			.unwrap_or(&empty);
 
 		for element in elements {
 			println!(
@@ -1715,6 +1720,13 @@ impl PlaytestUi {
 		}
 
 		println!("\n{} element(s)", elements.len());
+
+		if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+			wsync_warn!(
+				"The list stopped at --limit {}; raise it or filter with --class/--name/--root",
+				self.limit
+			);
+		}
 
 		Ok(())
 	}

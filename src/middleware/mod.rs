@@ -265,6 +265,12 @@ impl Middleware {
 	}
 }
 
+/// Turns on the MeshPart mesh models only a serving daemon's plugin reads
+/// (see `helpers::mesh_part`). Call before the first snapshot
+pub fn enable_mesh_models() {
+	helpers::enable_mesh_models();
+}
+
 /// Whether a resolved sync rule may produce an instance under this context's
 /// scope (Design §7.0). Code scope reads project files, `.luau` sources and
 /// the instance-data sidecars that identify them — every other file is

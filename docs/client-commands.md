@@ -323,6 +323,7 @@ wsync plan resolve --path src/Client/UIController.client.luau --studio
 **Notes**
 
 - Does not mutate disk or Studio.
+- Accepts `--project <path>` like every live command; the plan reads nothing from it and carries it into `executeCommand`.
 - Returns `mutates`, `requires`, `risks`, and an `executeCommand` string.
 - Available as a dry-run explanation before a risky write; it is not a mandatory ritual before every mutation.
 - `plan set`, `plan new` and `plan rm` take the Studio path positionally or as `--path`, exactly like the commands they explain.
@@ -1586,7 +1587,7 @@ wsync new --project . --path Workspace --class Part --name Box --props '{"Anchor
 
 ### `wsync rm`
 
-Destroys a live Studio instance.
+Removes a live Studio instance.
 
 **Usage**
 
@@ -1603,7 +1604,7 @@ wsync rm --project . --path Workspace/Box
 
 **Notes**
 
-- Calls `:Destroy()` through the plugin and records the write in `writes.log`.
+- Unparents the instance through the plugin (`Parent = nil`, never `:Destroy()`) as its own change-history entry, so `wsync undo` brings it back; the write is recorded in `writes.log`.
 - Deletions that reach disk through syncback honor `move_to_bin`; force-overwrite and prune paths back removed trees up to `.wsync-backups/<timestamp>/` first.
 - The Studio path is positional or `--path` — every single-instance command takes both forms; passing both is accepted only when they name the same path.
 
@@ -1807,7 +1808,7 @@ wsync undo --project .
 **Notes**
 
 - Drives Studio's own undo stack — the same history as Ctrl+Z in Studio — so it can reverse the user's own edits, not only WSync's. Say what you are about to undo before you undo it.
-- A completed bulk disk-to-Studio pull is one recording, so one undo reverses the whole pull.
+- Every WSync write (`set`, `new`, `rm`, `mv`, the attribute and tag commands, `call`) is its own change-history entry, so one undo right after it reverses exactly that write. A completed bulk disk-to-Studio pull is one recording, so one undo reverses the whole pull.
 
 ---
 

@@ -109,7 +109,23 @@ impl Program {
 				.env("RUST_VERBOSE", verbosity)
 				.env("RUST_LOG_STYLE", log_style)
 				.env("RUST_BACKTRACE", backtrace)
-				.env("RUST_YES", yes);
+				.env("RUST_YES", yes)
+				// A self-spawn is the background half of an `--async` command
+				// (serve, build/sourcemap --watch): it must not hold the
+				// caller's stdio, or anything reading the caller's output
+				// waits until the server exits
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null());
+
+			// Its own process group, so the caller's terminal signals
+			// (Ctrl-C) do not reach the server it left running
+			#[cfg(unix)]
+			{
+				use std::os::unix::process::CommandExt;
+
+				command.process_group(0);
+			}
 
 			return command;
 		};

@@ -263,6 +263,10 @@ function Inspect.ops.tree(args: Args, _ctx)
 	local nodesLeft = Inspect.LIMITS.treeMaxNodes
 	local visited = 0
 	local anyTruncated = false
+	-- Why: branches below `depth` were cut off (raise --depth to see them),
+	-- or the node budget ran out (narrow the path or lower --depth)
+	local depthLimited = false
+	local nodeLimited = false
 
 	local function build(current: Instance, remaining: number): { [string]: any }
 		visited += 1
@@ -284,6 +288,7 @@ function Inspect.ops.tree(args: Args, _ctx)
 			if #children > 0 then
 				node.truncated = true
 				anyTruncated = true
+				depthLimited = true
 			end
 
 			return node
@@ -295,6 +300,7 @@ function Inspect.ops.tree(args: Args, _ctx)
 			if nodesLeft <= 0 then
 				node.truncated = true
 				anyTruncated = true
+				nodeLimited = true
 				break
 			end
 
@@ -317,6 +323,8 @@ function Inspect.ops.tree(args: Args, _ctx)
 		depth = depth,
 		visitedNodes = visited,
 		truncated = anyTruncated,
+		depthLimited = depthLimited,
+		nodeLimited = nodeLimited,
 	}
 
 	if depthClamped then

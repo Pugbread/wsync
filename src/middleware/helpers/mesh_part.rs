@@ -1,5 +1,5 @@
 use anyhow::Result;
-use log::{debug, error, trace};
+use log::{debug, error, trace, warn};
 use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder, WeakDom};
 use roblox_install::RobloxStudio;
 use std::{
@@ -8,7 +8,10 @@ use std::{
 	io::BufWriter,
 	path::Path,
 	process,
-	sync::RwLock,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		RwLock,
+	},
 	thread,
 };
 
@@ -17,6 +20,22 @@ use crate::{ext::PathExt, util, Properties};
 const CUSTOM_MESH_PART_PROPERTIES: [&str; 2] = ["MeshContent", "InitialSize"];
 
 static INDEX: RwLock<u32> = RwLock::new(0);
+
+/// Whether this process writes MeshPart mesh models at all. Only the Studio
+/// plugin reads them (through `meshSource`), so only a serving daemon needs
+/// them; `build`, `sourcemap`, `lint` and `source --disk` would just be
+/// writing files nobody loads
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Set after the first failed write: the next would fail the same way (on
+/// macOS, App Management blocks writes into another app's bundle), so it is
+/// said once and not retried for every MeshPart
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Turns the mesh models on for this process (a serving daemon)
+pub fn enable() {
+	ENABLED.store(true, Ordering::Relaxed);
+}
 
 pub fn save_mesh(properties: &Properties) -> Option<String> {
 	let mut mesh_properties: HashMap<&str, Variant> = HashMap::new();
@@ -28,6 +47,10 @@ pub fn save_mesh(properties: &Properties) -> Option<String> {
 	}
 
 	if mesh_properties.is_empty() {
+		return None;
+	}
+
+	if !ENABLED.load(Ordering::Relaxed) || FAILED.load(Ordering::Relaxed) {
 		return None;
 	}
 
@@ -70,7 +93,14 @@ pub fn save_mesh(properties: &Properties) -> Option<String> {
 			Some(name)
 		}
 		Err(err) => {
-			error!("Failed to write MeshPart temporary model: {err}");
+			if !FAILED.swap(true, Ordering::Relaxed) {
+				warn!(
+					"Cannot write MeshPart mesh models into Roblox Studio's content folder ({err}), so MeshParts synced \
+					from disk keep the mesh Studio already has. On macOS, allow your terminal (or WSync) under System \
+					Settings → Privacy & Security → App Management. This is reported once"
+				);
+			}
+
 			None
 		}
 	}
