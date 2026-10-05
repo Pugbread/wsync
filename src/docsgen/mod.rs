@@ -86,14 +86,56 @@ pub struct GeneratedDocs {
 
 /// Renders the generated docs from facts. Pure: no I/O, no clock
 pub fn render(input: &DocsInput) -> GeneratedDocs {
-	let project_memory = render::project_memory(input);
+	let mut project_memory = render::project_memory(input);
+	let mut agent_contract = render::agent_contract(input);
+
+	// A Rojo-scope repository is served by `rwsync` (the installed `wsync` may
+	// predate Rojo scope and refuse the team's project file)
+	if input.project.scope.is_rojo() {
+		project_memory = rojo_cli(&project_memory);
+		agent_contract = rojo_cli(&agent_contract);
+	}
+
 	let wsync_md = markers::upsert(None, PROJECT_MEMORY, &project_memory, WSYNC_MD_PREAMBLE);
 
 	GeneratedDocs {
 		project_memory,
 		wsync_md,
-		agent_contract: render::agent_contract(input),
+		agent_contract,
 	}
+}
+
+/// Rewrites every `wsync` command invocation in rendered docs to `rwsync`:
+/// a `wsync` word followed by a space or a closing backtick and not part of
+/// a path, file name or marker (`.wsync/`, `wsync.md`, `wsync:...`). The
+/// installed binary's path follows suit
+pub fn rojo_cli(text: &str) -> String {
+	let text = text.replace("~/.wsync/bin/wsync", "~/.wsync/bin/rwsync");
+	let bytes = text.as_bytes();
+	let mut out = String::with_capacity(text.len() + 64);
+	let mut last = 0;
+	let mut index = 0;
+
+	while let Some(found) = text[index..].find("wsync") {
+		let start = index + found;
+		let end = start + "wsync".len();
+		let before = start.checked_sub(1).map(|at| bytes[at]);
+		let after = bytes.get(end).copied();
+
+		let standalone = !before.is_some_and(|byte| byte.is_ascii_alphanumeric() || b"./\\_-".contains(&byte))
+			&& matches!(after, Some(b' ') | Some(b'`'));
+
+		if standalone {
+			out.push_str(&text[last..start]);
+			out.push_str("rwsync");
+			last = end;
+		}
+
+		index = end;
+	}
+
+	out.push_str(&text[last..]);
+	out
 }
 
 /// Merges the tool reference into `wsync.md`, preserving notes around the block

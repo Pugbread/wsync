@@ -43,6 +43,9 @@ local peek = Fusion.peek
 -- daemon wait); green and red reuse the diff palette
 local AMBER = Color3.fromRGB(235, 180, 75)
 
+-- The "[ROJO IDENTIFIED]" tag (Rojo's own red)
+local ROJO_COLOR = Color3.fromRGB(225, 56, 53)
+
 type Props = {
 	App: { [string]: any },
 }
@@ -98,6 +101,15 @@ return function(props: Props): { Instance }
 
 	local statusText = Computed(function(use)
 		return use(descriptor).status
+	end)
+
+	-- "[ROJO IDENTIFIED]": a daemon serving a team's Rojo repository
+	local tagText = Computed(function(use)
+		return use(descriptor).tag or ""
+	end)
+
+	local hasTag = Computed(function(use)
+		return use(descriptor).tag ~= nil
 	end)
 
 	-- The single dynamic action button: label and emphasis follow the state;
@@ -173,8 +185,18 @@ return function(props: Props): { Instance }
 					TextSize = Theme.TextSize.Medium,
 					TextTruncate = Enum.TextTruncate.AtEnd,
 				},
-				Container {
+				Text {
 					LayoutOrder = 2,
+					Size = UDim2.new(1, 0, 0, 16),
+					AutomaticSize = Enum.AutomaticSize.None,
+					Text = tagText,
+					Visible = hasTag,
+					Font = Theme.Fonts.Bold,
+					TextSize = Theme.TextSize.Small,
+					Color = ROJO_COLOR,
+				},
+				Container {
+					LayoutOrder = 3,
 					Size = UDim2.fromScale(1, 0),
 					[Children] = {
 						New "Frame" {

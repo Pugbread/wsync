@@ -357,7 +357,8 @@ function Bulk.ops.read_subtree(args: Args, _ctx)
 		session = activeSession,
 		now = now,
 		nodes = 0,
-		codeScope = SyncScope.isCode(),
+		-- Rojo scope pulls what its files can carry, like code scope
+		codeScope = SyncScope.isCode() or SyncScope.isRojo(),
 		sources = {},
 	}
 

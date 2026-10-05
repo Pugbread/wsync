@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
 	config::Config,
-	constants::default_sync_rules,
+	constants::{default_sync_rules, rojo_sync_rules},
 	core::meta::SyncRule,
 	middleware::Middleware,
 	project::{Project, ProjectNode, ProjectPath},
@@ -75,7 +75,8 @@ impl RuleGroup {
 			| Middleware::ClientScript
 			| Middleware::LocalScript
 			| Middleware::RunServerScript
-			| Middleware::ModuleScript => Self::Scripts,
+			| Middleware::ModuleScript
+			| Middleware::PluginScript => Self::Scripts,
 			Middleware::StringValue | Middleware::RichStringValue | Middleware::LocalizationTable => Self::Values,
 			Middleware::JsonModule | Middleware::TomlModule | Middleware::YamlModule | Middleware::MsgpackModule => {
 				Self::Modules
@@ -187,7 +188,13 @@ impl ProjectFacts {
 	/// Touches no files
 	pub fn from_project(project: &Project, config: &Config) -> Self {
 		let rules: Vec<SyncRule> = if project.sync_rules.is_empty() {
-			default_sync_rules().clone()
+			// Rojo scope documents Rojo's own conventions, the ones the team
+			// and its tooling use
+			if project.scope().is_rojo() {
+				rojo_sync_rules(project.emit_legacy_scripts()).clone()
+			} else {
+				default_sync_rules().clone()
+			}
 		} else {
 			project.sync_rules.clone()
 		};
@@ -293,7 +300,10 @@ impl ProjectFacts {
 	/// mode flag (see the scheme on the `Middleware` enum)
 	pub fn script_class(&self, middleware: &Middleware) -> &'static str {
 		match middleware {
-			Middleware::ServerScript | Middleware::ClientScript | Middleware::RunServerScript => "Script",
+			Middleware::ServerScript
+			| Middleware::ClientScript
+			| Middleware::RunServerScript
+			| Middleware::PluginScript => "Script",
 			Middleware::LocalScript => "LocalScript",
 			_ => "ModuleScript",
 		}

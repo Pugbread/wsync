@@ -703,9 +703,9 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 			continue;
 		}
 
-		// Full scope keeps Studio-only children under containers that keep
-		// unknowns; that is the projection working, not drift
-		if side.scope == "full"
+		// Full and Rojo scope keep Studio-only children under containers that
+		// keep unknowns; that is the projection working, not drift
+		if side.scope != "code"
 			&& str_field(script, "parentRef").is_some_and(|parent| side.keep_unknowns.contains(parent))
 		{
 			kept_studio_only += 1;

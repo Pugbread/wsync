@@ -274,7 +274,7 @@ impl CompareEntry {
 			(Some(descendants), EntryChange::Remove) if !self.descendants_truncated => Some(
 				descendants
 					.iter()
-					.filter(|descendant| scope.allows_class(&descendant.class))
+					.filter(|descendant| scope.compares_class(&descendant.class))
 					.map(|descendant| {
 						(
 							descendant.path.clone(),
@@ -350,7 +350,7 @@ pub async fn compare(State(state): State<AppState>, body: Bytes) -> Response {
 		// Code scope (Design §7.0): entries outside the class allowlist are
 		// dropped server-side — those instances are Studio-authoritative and
 		// never part of the projection. A drop, never an error
-		if !scope.allows_class(&entry.class) {
+		if !scope.compares_class(&entry.class) {
 			debug!(
 				"Dropping compare entry {} ({}): class is outside the code-scope projection",
 				entry.instance_path, entry.class
@@ -528,6 +528,15 @@ async fn connect_commit(
 	}
 
 	let guard_generation = state.crash_guard.begin();
+	let rojo = state.core.project().scope().is_rojo();
+
+	// Rojo scope: disk is about to replace what Studio holds; keep Studio's
+	// copy of every script it would lose first
+	let studio_copies = if rojo {
+		keep_studio_copies(state, &items, &workspace_dir, &transfer_id).await
+	} else {
+		0
+	};
 
 	// Roots that need Studio's content on disk: something Studio wins that
 	// exists in Studio. Everything else is handled without a pull
@@ -596,7 +605,9 @@ async fn connect_commit(
 		count(Winner::Disk),
 		count(Winner::Studio),
 		count(Winner::StudioKeepDisk),
-		if base.is_some() {
+		if rojo {
+			"Rojo scope: disk wins"
+		} else if base.is_some() {
 			"three-way against the sync base"
 		} else {
 			"no sync base: Studio-first"
@@ -750,10 +761,16 @@ async fn connect_commit(
 
 	if backlogged > 0 {
 		info!("Backlogged {backlogged} disk entr(ies) that lost to Studio");
+	}
 
+	if studio_copies > 0 {
+		info!("Backlogged {studio_copies} Studio cop(ies) that disk replaced");
+	}
+
+	if backlogged + studio_copies > 0 {
 		state.ws.emit(Event::Backlog {
 			total: state.backlog.list().len(),
-			added: backlogged,
+			added: backlogged + studio_copies,
 		});
 	}
 
@@ -766,7 +783,7 @@ async fn connect_commit(
 		"direction": "studio",
 		"transferId": transfer_id,
 		"backups": backups,
-		"backlogged": backlogged,
+		"backlogged": backlogged + studio_copies,
 		"toStudio": pushed,
 		"toDisk": count(Winner::Studio) + count(Winner::StudioKeepDisk),
 		"threeWay": base.is_some(),
@@ -777,6 +794,191 @@ async fn connect_commit(
 		"rehydrate": !staged_roots.is_empty(),
 	}))
 	.into_response()
+}
+
+/// Most Studio copies one Rojo-scope connect keeps. A place far behind the
+/// repository (a stale copy, another branch) can differ in thousands of
+/// scripts; each copy is a plugin round trip, and past this many the connect
+/// itself would stall. The rest are logged by path instead
+const STUDIO_COPY_LIMIT: usize = 500;
+
+/// Rojo scope's safety net. Rojo's own connect overwrites Studio with disk
+/// and keeps nothing; before this one does the same, it pulls Studio's copy
+/// of every script that is about to change or disappear — a differing script
+/// whose source really differs, and every Studio-only folder or script the
+/// connect deletes — and keeps it in the backlog (outside the repository:
+/// `.wsync-backups/` is git-excluded), written in Rojo's file forms at the
+/// path it would have on disk. `wsync backlog restore` puts it back.
+///
+/// Best effort, never a gate: a copy that cannot be pulled is logged and the
+/// connect goes on, as Rojo's would. Returns how many entries were kept
+async fn keep_studio_copies(state: &AppState, items: &[Item], workspace_dir: &Path, transfer_id: &str) -> usize {
+	struct Target {
+		item_id: u32,
+		reference: String,
+		instance_path: String,
+		dir: PathBuf,
+		context: crate::core::meta::Context,
+	}
+
+	let targets: Vec<Target> = {
+		let tree = state.core.tree();
+
+		items
+			.iter()
+			.filter_map(|item| {
+				let target = match item.state {
+					// Only a script whose text differs has anything to lose:
+					// any other difference (a property disk sets) is not in a
+					// Rojo file
+					"differs" => {
+						if !util::is_script(&item.class) {
+							return None;
+						}
+
+						let instance = tree.get_instance(item.instance)?;
+						let disk = Key::of(&instance.class, &instance.properties);
+
+						if item.studio.key.as_ref() == Some(&disk) {
+							return None;
+						}
+
+						let meta = tree.get_meta(item.instance)?;
+
+						(own_dir_parent(meta)?, meta.context.clone())
+					}
+					"missing-on-disk" => {
+						if !Scope::CODE_CLASSES.contains(&item.class.as_str()) {
+							return None;
+						}
+
+						let parent = instance_at_path(&tree, parent_instance_path(&item.instance_path)?)?;
+						let meta = tree.get_meta(parent)?;
+
+						(children_dir(meta)?, meta.context.clone())
+					}
+					_ => return None,
+				};
+
+				Some(Target {
+					item_id: item.id,
+					reference: util::format_ref(item.instance),
+					instance_path: item.instance_path.clone(),
+					dir: target.0,
+					context: target.1,
+				})
+			})
+			.collect()
+	};
+
+	if targets.is_empty() {
+		return 0;
+	}
+
+	if targets.len() > STUDIO_COPY_LIMIT {
+		warn!(
+			"Connect {transfer_id}: disk replaces {} Studio scripts or folders; keeping Studio copies of the first {STUDIO_COPY_LIMIT} only",
+			targets.len()
+		);
+
+		for target in &targets[STUDIO_COPY_LIMIT..] {
+			warn!("Connect {transfer_id}: no Studio copy kept of {}", target.instance_path);
+		}
+	}
+
+	let staging = workspace_dir
+		.join(BACKUPS_DIR)
+		.join("backlog-staging")
+		.join(format!("{transfer_id}-studio"));
+
+	let mut kept = 0;
+
+	for target in targets.iter().take(STUDIO_COPY_LIMIT) {
+		let stage_root = staging.join(target.item_id.to_string());
+
+		let staged = match bulk::stage_studio_copy(state, &target.reference, &target.context, &stage_root).await {
+			Ok(staged) => staged,
+			Err(err) => {
+				warn!(
+					"Connect {transfer_id}: could not keep Studio's copy of {}: {err}",
+					target.instance_path
+				);
+				continue;
+			}
+		};
+
+		for entry in staged {
+			let Some(rel_dir) = target.dir.strip_prefix(workspace_dir).ok() else {
+				continue;
+			};
+
+			let Some(name) = entry.file_name() else {
+				continue;
+			};
+
+			let rel_path = rel_dir.join(name).to_string_lossy().replace('\\', "/");
+
+			if state
+				.backlog
+				.capture(&rel_path, &entry, backlog::Reason::StudioCopy)
+				.is_some()
+			{
+				kept += 1;
+			}
+		}
+	}
+
+	fs::remove_dir_all(&staging).ok();
+
+	kept
+}
+
+/// The directory an instance's own files sit in: the parent of its folder,
+/// or of its file when it has no folder
+fn own_dir_parent(meta: &crate::core::meta::Meta) -> Option<PathBuf> {
+	let relevant = meta.source.relevant();
+
+	relevant
+		.iter()
+		.find_map(|entry| match entry {
+			SourceEntry::Folder(path) => path.parent().map(Path::to_owned),
+			_ => None,
+		})
+		.or_else(|| {
+			relevant.iter().find_map(|entry| match entry {
+				SourceEntry::File(path) => path.parent().map(Path::to_owned),
+				_ => None,
+			})
+		})
+}
+
+/// The directory an instance's children are written into: its folder
+fn children_dir(meta: &crate::core::meta::Meta) -> Option<PathBuf> {
+	meta.source.relevant().iter().find_map(|entry| match entry {
+		SourceEntry::Folder(path) => Some(path.clone()),
+		_ => None,
+	})
+}
+
+fn parent_instance_path(instance_path: &str) -> Option<&str> {
+	instance_path.rsplit_once('/').map(|(parent, _)| parent)
+}
+
+/// The tree instance at a `/`-joined instance path below the root (first
+/// match per segment)
+fn instance_at_path(tree: &Tree, instance_path: &str) -> Option<Ref> {
+	let mut current = tree.root_ref();
+
+	for name in instance_path.split('/') {
+		current = tree
+			.get_instance(current)?
+			.children()
+			.iter()
+			.copied()
+			.find(|child| tree.get_instance(*child).is_some_and(|child| child.name == name))?;
+	}
+
+	Some(current)
 }
 
 /// Safe mode's answer to a connect: what it would have done, written to the
@@ -847,8 +1049,14 @@ fn refuse_in_safe_mode(
 		.into_response()
 }
 
-/// Decides every item against the base
+/// Decides every item against the base. Rojo scope has no base to consult:
+/// disk wins every difference, exactly as Rojo's own connect does (what
+/// Studio held is kept in the backlog first, see `keep_studio_copies`)
 fn decide(core: &Core, items: &[Item], base: Option<&BaseView>) -> Vec<Winner> {
+	if core.project().scope().is_rojo() {
+		return vec![Winner::Disk; items.len()];
+	}
+
 	let tree = core.tree();
 	let tree_ambiguous = sync_base::ambiguous_paths(&tree);
 

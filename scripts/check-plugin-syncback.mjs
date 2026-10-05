@@ -52,6 +52,7 @@ const MODULES = {
 	equals: "Helpers/equals.luau",
 	generateRef: "Helpers/generateRef.luau",
 	SyncScope: "SyncScope.luau",
+	DiscoveryPolicy: "Discovery/Policy.luau",
 	Processor: "Core/Processor/init.luau",
 	Read: "Core/Processor/Read.luau",
 	Write: "Core/Processor/Write.luau",

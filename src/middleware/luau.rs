@@ -23,6 +23,8 @@ pub enum ScriptType {
 	Local,
 	/// plain `.luau` — `ModuleScript`.
 	Module,
+	/// Rojo's `.plugin` — `Script`, RunContext = Plugin (Rojo scope only).
+	Plugin,
 }
 
 impl From<Middleware> for ScriptType {
@@ -33,6 +35,7 @@ impl From<Middleware> for ScriptType {
 			Middleware::ClientScript => ScriptType::Client,
 			Middleware::LocalScript => ScriptType::Local,
 			Middleware::ModuleScript => ScriptType::Module,
+			Middleware::PluginScript => ScriptType::Plugin,
 			_ => panic!("Cannot convert {middleware:?} to ScriptType"),
 		}
 	}
@@ -46,6 +49,7 @@ pub fn read_luau(path: &Path, vfs: &Vfs, script_type: ScriptType) -> Result<Snap
 		ScriptType::Client => ("Script", Some(Variant::Enum(Enum::from_u32(2)))),
 		ScriptType::Local => ("LocalScript", None),
 		ScriptType::Module => ("ModuleScript", None),
+		ScriptType::Plugin => ("Script", Some(Variant::Enum(Enum::from_u32(3)))),
 	};
 
 	let mut snapshot = Snapshot::new().with_class(class_name);

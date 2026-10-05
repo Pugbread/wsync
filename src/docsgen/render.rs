@@ -306,6 +306,7 @@ fn instance_for(rule: &SyncRuleFact) -> String {
 		Middleware::ServerScript => String::from("`Script` named `Foo` (`RunContext = Legacy`)"),
 		Middleware::RunServerScript => String::from("`Script` named `Foo` (`RunContext = Server`)"),
 		Middleware::ClientScript => String::from("`Script` named `Foo` (`RunContext = Client`)"),
+		Middleware::PluginScript => String::from("`Script` named `Foo` (`RunContext = Plugin`)"),
 		Middleware::LocalScript => String::from("`LocalScript` named `Foo`"),
 		Middleware::ModuleScript => String::from("`ModuleScript` named `Foo`"),
 		Middleware::StringValue => String::from("`StringValue` named `Foo`, `Value` is the file text"),
@@ -346,7 +347,15 @@ fn conventions_table(project: &ProjectFacts, group: RuleGroup) -> Option<String>
 			continue;
 		};
 
-		let _ = writeln!(table, "| `{file}` | {} |", instance_for(rule));
+		let instance = if project.scope.is_rojo() && rule.middleware == Middleware::InstanceData {
+			String::from(
+				"Rojo metadata for the sibling instance: `properties`, `attributes`, `ignoreUnknownInstances` (and `className` in a folder's `init.meta.json`)",
+			)
+		} else {
+			instance_for(rule)
+		};
+
+		let _ = writeln!(table, "| `{file}` | {instance} |");
 	}
 
 	Some(table.trim_end().to_owned())
@@ -501,7 +510,12 @@ fn what_syncs(doc: &mut Doc, input: &DocsInput) {
 
 	doc.block("**When both sides change the same thing.**");
 
-	doc.block("A connect decides every difference against the last state both sides agreed on: the side that changed since then wins, so disk edits made while the daemon was down reach Studio instead of being overwritten. Only when both sides changed the same script (or there is no recorded agreement yet) does Studio win, with the displaced disk bytes kept in the backlog; guarded mid-session clashes resolve the same way. There is no blocking divergence choice. A backlog entry is recovery material, not a pending instruction to restore or delete anything.");
+	if project.scope.is_rojo() {
+		doc.block("This is a team Rojo repository, served in **Rojo scope**: it syncs exactly the way Rojo 7 does — one way, disk → Studio — so the repository only ever changes when you (or an agent) edit its files. A connect works like Rojo's: disk wins every difference. Scripts take their disk text, files new on disk are created in Studio, and Studio-only instances are deleted unless the parent sets `$ignoreUnknownInstances` (`ignoreUnknownInstances` in an `init.meta.json`). Before Studio loses a script that way, its Studio copy is kept in the backlog. There is no blocking divergence choice. A backlog entry is recovery material, not a pending instruction to restore or delete anything.");
+		doc.block("**Nothing in Studio is ever written to disk.** Make every code change in the files here; an edit made in Studio (by you, an agent's live write, or a teammate syncing into a shared place) stays in Studio and is replaced by disk's version on the next connect. Live write commands still act on Studio for testing, never on the repository. The project file is the team's and is never edited.");
+	} else {
+		doc.block("A connect decides every difference against the last state both sides agreed on: the side that changed since then wins, so disk edits made while the daemon was down reach Studio instead of being overwritten. Only when both sides changed the same script (or there is no recorded agreement yet) does Studio win, with the displaced disk bytes kept in the backlog; guarded mid-session clashes resolve the same way. There is no blocking divergence choice. A backlog entry is recovery material, not a pending instruction to restore or delete anything.");
+	}
 	if registry.is_shipped("backlog") {
 		doc.block("Use `wsync backlog list` for an observed lost edit and `backlog diff <id>` to compare it with the file there now. `backlog restore <id>` writes disk and pushes to Studio; `backlog drop <id>` deletes the retained recovery copy; `backlog pin <id>` keeps an entry past its expiry. Run these only when their effects are within the user's request. Entries expire after a day unless pinned; the backlog is not durable version history.");
 	}
@@ -602,10 +616,14 @@ fn conventions(doc: &mut Doc, input: &DocsInput) {
 			project.project_file
 		));
 	} else {
-		doc.block(
+		doc.block(if project.scope.is_rojo() {
+			"These tables are generated from the sync rules actually in effect (Rojo 7's\n\
+			 own rules; this project overrides none of them). First match wins. A file\n\
+			 shape not listed is ignored, exactly as Rojo ignores it."
+		} else {
 			"These tables are generated from the sync rules actually in effect (the\n\
-			 built-in defaults; this project overrides none of them). First match wins.",
-		);
+			 built-in defaults; this project overrides none of them). First match wins."
+		});
 	}
 
 	doc.block(
@@ -647,17 +665,35 @@ fn conventions(doc: &mut Doc, input: &DocsInput) {
 			"- The synced roots in §3 are the only valid entry points. Arbitrary folders in\n\
 			 \x20 the project root are not children of `game`; they are simply unmapped.",
 		),
-		String::from(
+		String::from(if project.scope.is_rojo() {
+			"- An empty directory is an empty `Folder`, as in Rojo. Git commits no empty\n\
+			 \x20 directories, so a Folder that is only an empty directory exists on this\n\
+			 \x20 machine alone."
+		} else {
 			"- Empty plain directories are ignored until they contain something syncable,\n\
-			 \x20 so a placeholder folder cannot shadow a same-named script.",
-		),
+			 \x20 so a placeholder folder cannot shadow a same-named script."
+		}),
 		String::from(
 			"- File and directory renames/moves sync as Roblox renames and reparents while\n\
 			 \x20 they stay under a mapped root.",
 		),
 	];
 
-	if let Some(pattern) = project.metadata_pattern() {
+	if project.scope.is_rojo() {
+		rules.push(String::from(
+			"- `*.meta.json` / `init.meta.json` are Rojo metadata (`properties`,\n\
+			 \x20 `attributes`, `ignoreUnknownInstances`, and `className` for folders). They\n\
+			 \x20 are the team's files: edit them by hand like any source file. WSync reads\n\
+			 \x20 them and only ever writes `properties.RunContext` (for a script whose\n\
+			 \x20 RunContext its suffix cannot say), keeping every other key as it was.",
+		));
+		rules.push(String::from(
+			"- Never add WSync settings to the project file, and never commit WSync's own\n\
+			 \x20 files: `wsync.toml`, `wsync.md`, `.wsync-backups/` (and `AGENTS.md`,\n\
+			 \x20 `CLAUDE.md`, `.codex/` when the team does not track them) are kept out of\n\
+			 \x20 git through `.git/info/exclude`.",
+		));
+	} else if let Some(pattern) = project.metadata_pattern() {
 		rules.push(format!(
 			"- `{pattern}` sidecars carry `$className`, properties, attributes, tags and\n\
 			 \x20 `originalName` for the instance they sit next to. Property changes made\n\
@@ -715,6 +751,25 @@ fn script_flavor_note(project: &ProjectFacts) -> String {
 
 	// Only meaningful when the rules in effect actually distinguish server and
 	// client scripts
+	if project.scope.is_rojo() {
+		notes.push(if project.has_middleware(&Middleware::LocalScript) {
+			"These are Rojo's conventions (`emitLegacyScripts` is on, Rojo's default):\n\
+			 `.server` is a `Script` with `RunContext = Legacy`, `.client` a\n\
+			 `LocalScript`, `.plugin` a `Script` with `RunContext = Plugin`, and a plain\n\
+			 `.luau` a `ModuleScript`. A `Script` with any other RunContext is a\n\
+			 `.server` file plus `\"properties\": { \"RunContext\": \"Client\" }` in the\n\
+			 `.meta.json` beside it. There is no `.local` or `.runserver` form here."
+		} else {
+			"These are Rojo's conventions with `emitLegacyScripts` off: `.server` is a\n\
+			 `Script` with `RunContext = Server`, `.client` a `Script` with\n\
+			 `RunContext = Client`, `.plugin` a `Script` with `RunContext = Plugin`. A\n\
+			 `LocalScript` has no file form and stays in Studio."
+		});
+		notes.push("New script files use the `.luau` form; `.lua` files are read as well.");
+
+		return notes.join("\n\n");
+	}
+
 	if project.has_middleware(&Middleware::ServerScript) || project.has_middleware(&Middleware::ClientScript) {
 		notes.push(
 			"Script class and RunContext are encoded in the file suffix: `.server` is a\n\
@@ -756,6 +811,15 @@ fn script_flavor_note(project: &ProjectFacts) -> String {
 }
 
 fn name_safety_note(project: &ProjectFacts) -> String {
+	if project.scope.is_rojo() {
+		return String::from(
+			"Rojo scope never renames an instance to fit a file name: a Studio name Rojo\n\
+			 cannot use (`< > : \" / \\ | ? *`, a control character, a trailing space or\n\
+			 dot, a reserved Windows device name) stays in Studio with a warning. When two\n\
+			 siblings would land on the same path, the second is skipped with an error.",
+		);
+	}
+
 	let rename = if project.rename_instances {
 		"Studio names a path cannot express are **not** percent-encoded.\n\
 		 `renameInstances` is on, so WSync writes a safe file name and records the\n\

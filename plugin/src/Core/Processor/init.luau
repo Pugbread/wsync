@@ -194,8 +194,10 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 					updatedProperties[property] = value
 				end
 
-				-- If snapshot does not have the property we want it to be default
-			else
+				-- If snapshot does not have the property we want it to be default —
+				-- except on Rojo scope, where a property disk does not name is left
+				-- exactly as Studio has it, as Rojo leaves it
+			elseif SyncScope.resetsUnnamedProperties() then
 				local readSuccess, instanceValue = Dom.readProperty(instance, property)
 
 				if not readSuccess then

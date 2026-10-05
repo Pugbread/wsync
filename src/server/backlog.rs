@@ -63,6 +63,10 @@ pub enum Reason {
 	/// A mid-session change clashed with Studio and Studio won
 	#[serde(rename = "conflict")]
 	Conflict,
+	/// Studio's copy of what a Rojo-scope connect (or clash) replaced with
+	/// disk's version — Rojo itself would have discarded it
+	#[serde(rename = "studio-copy")]
+	StudioCopy,
 }
 
 impl Reason {
@@ -70,6 +74,7 @@ impl Reason {
 		match self {
 			Self::InitialSync => "initial-sync",
 			Self::Conflict => "conflict",
+			Self::StudioCopy => "studio-copy",
 		}
 	}
 }

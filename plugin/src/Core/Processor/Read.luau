@@ -19,10 +19,11 @@ local Error = require(script.Parent.Parent.Error)
 --- Code scope (Design §7.0): exactly the four allowlisted classes sync back —
 --- `Folder` always (even scriptless: the old `isScriptRelated` gate is what
 --- this replaces), scripts always, everything else never enters a push frame.
---- Full scope has no class gate (the retired `OnlyCodeMode` derives from the
+--- Rojo scope pushes the same classes: Rojo's files carry nothing else. Full
+--- scope has no class gate (the retired `OnlyCodeMode` derives from the
 --- scope and is false there).
 local function passesScope(instance: Instance): boolean
-	return not SyncScope.isCode() or SyncScope.isCodeClass(instance.ClassName)
+	return SyncScope.syncsBackClass(instance.ClassName)
 end
 
 local function validateValue(value: any, propertyType: string?): boolean

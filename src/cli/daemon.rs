@@ -348,6 +348,35 @@ fn persist_metadata(
 		return Ok(());
 	}
 
+	// A Rojo-scope project file is the team's: nothing of WSync's goes in it.
+	// The game ID — all the plugin needs to find this daemon — is kept in
+	// the workspace's own (git-excluded) `wsync.toml` instead
+	if crate::project::rojo_compat() {
+		if let Some(game_id) = game_id {
+			crate::core::helpers::rojo::set_workspace_key(
+				project_path.get_parent(),
+				"rojo_game_id",
+				&game_id.to_string(),
+				"# The Roblox game (universe) this checkout's place belongs to, so the\n\
+				 # Studio plugin connects to this daemon for that game only",
+			);
+
+			// The file may have only just been created: load it as this
+			// workspace's config, then make sure the value is current
+			Config::load_workspace(project_path.get_parent());
+			Config::new_mut().rojo_game_id = game_id;
+			debug!("Recorded rojo_game_id = {game_id} in the workspace's wsync.toml");
+		}
+
+		if group_id.is_some() || !place_ids.is_empty() {
+			log::warn!(
+				"Rojo scope never edits the team's project file; --group-id/--place-id were not saved (--game-id is enough to connect)"
+			);
+		}
+
+		return Ok(());
+	}
+
 	let mut project = Project::load(project_path)?;
 	let mut changed = false;
 

@@ -306,6 +306,33 @@ impl Handler {
 
 		trace!("Received client event: {total:?} changes");
 
+		// Rojo scope is one-way, as Rojo is: disk → Studio only. A Studio edit
+		// is never written to disk (a teammate's sync into a shared place
+		// must never land in this working tree); the next connect puts disk's
+		// version back in Studio. Daemon-internal writes still apply
+		if !bypass && lock!(self.project).scope().is_rojo() {
+			static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+			if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+				warn!("Rojo scope is one-way (disk → Studio): Studio edits are not written to disk");
+			}
+
+			debug!("Ignored {total} Studio change(s): Rojo scope is one-way");
+
+			if let Some(reply) = reply {
+				reply
+					.send(WriteResult {
+						applied: 0,
+						skipped: total,
+						conflicts: 0,
+						errors: Vec::new(),
+					})
+					.ok();
+			}
+
+			return;
+		}
+
 		// With the conflict engine on, per-op decisions replace the coarse
 		// count-threshold prompt (Design §6.3 supersedes §6.4 for pushes);
 		// engine-off mode keeps the inherited prompt exactly as it was

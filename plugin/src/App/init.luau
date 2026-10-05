@@ -139,7 +139,7 @@ function App.new()
 		self:home()
 
 		if Config:get("AutoConnect") then
-			self:connect()
+			self:connect(true)
 		end
 	else
 		self:setPage(Unavailable())
@@ -351,6 +351,13 @@ function App:dispatch(event)
 
 	self.flow:set(state)
 
+	-- A Rojo daemon the plugin found by itself waits for a click: make sure
+	-- the status card with its Connect button is what is showing (after an
+	-- AutoReconnect the Error page may still be up)
+	if state.name == "rojo-ready" and current.name ~= "rojo-ready" then
+		self:home()
+	end
+
 	if effect == "scan" then
 		self:__runScan(state)
 	elseif effect == "connect" then
@@ -364,9 +371,10 @@ end
 
 --- Start discovery — the only connect entry point (AutoConnect on place
 --- open, the status card's Connect button, AutoReconnect). A no-op unless
---- the machine is idle.
-function App:connect()
-	self:dispatch({ kind = "start" })
+--- the machine is idle. `auto` marks a scan the plugin started by itself: a
+--- Rojo-mode daemon it finds is identified, never connected (see Policy).
+function App:connect(auto: boolean?)
+	self:dispatch({ kind = "start", auto = auto })
 end
 
 --- The status card's single dynamic action button.
@@ -383,6 +391,9 @@ function App:flowAction()
 
 	if name == "idle" then
 		self:dispatch({ kind = "start" })
+	elseif name == "rojo-ready" then
+		-- The click that connects to the identified Rojo daemon
+		self:dispatch({ kind = "connect" })
 	elseif name == "scanning" or name == "waiting-daemon" then
 		self:dispatch({ kind = "cancel" })
 	elseif name == "found" then
@@ -435,6 +446,7 @@ function App:__runScan(state)
 				host = match.host,
 				port = match.port,
 				project = match.hello.project or match.hello.name,
+				rojo = match.hello.scope == "rojo",
 			})
 
 			return
@@ -716,7 +728,7 @@ function App:__connectTo(host: string, port: number, generation: number)
 			task.wait(RECONNECT_INTERVAL)
 
 			if self.lastUpdate + RECONNECT_INTERVAL <= os.clock() then
-				self:connect()
+				self:connect(true)
 			end
 		end
 	end)

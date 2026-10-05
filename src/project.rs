@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use colored::Colorize;
 use rbx_dom_weak::{types::Ref, Ustr, UstrMap};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-	config::Config,
+	config::{Config, ConfigKind},
 	core::{
 		meta::{NodePath, SyncRule},
 		tree::Tree,
@@ -26,12 +26,17 @@ use crate::{
 /// in every direction; every other class is Studio-authoritative and disk
 /// files outside the projection are ignored, never deleted. **Full**
 /// re-enables the whole middleware projection (the pre-ruling behavior) for
-/// power users — never a UI setting.
+/// power users — never a UI setting. **Rojo** serves a team's Rojo 7
+/// repository the way Rojo itself does (see [`rojo_compat`]): Rojo's file
+/// conventions and its whole projection reach Studio, disk wins at connect,
+/// and only what Rojo's own file forms can carry — scripts and folders —
+/// syncs back to disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
 	#[default]
 	Code,
 	Full,
+	Rojo,
 }
 
 impl Scope {
@@ -51,10 +56,12 @@ impl Scope {
 		"StarterCharacterScripts",
 	];
 
-	/// `"full"` opts out; anything else (including absence) is code scope
+	/// `"full"` and `"rojo"` opt out; anything else (including absence) is
+	/// code scope
 	pub fn parse(value: Option<&str>) -> Self {
 		match value {
 			Some("full") => Self::Full,
+			Some("rojo") => Self::Rojo,
 			_ => Self::Code,
 		}
 	}
@@ -63,6 +70,7 @@ impl Scope {
 		match self {
 			Self::Code => "code",
 			Self::Full => "full",
+			Self::Rojo => "rojo",
 		}
 	}
 
@@ -70,13 +78,58 @@ impl Scope {
 		matches!(self, Self::Code)
 	}
 
-	/// Whether instances of `class` are part of this scope's projection
+	pub fn is_rojo(&self) -> bool {
+		matches!(self, Self::Rojo)
+	}
+
+	/// Whether Studio-side instances of `class` may be written to disk. Rojo
+	/// scope writes back only what Rojo's file forms carry — the code classes
 	pub fn allows_class(&self, class: &str) -> bool {
 		match self {
 			Self::Full => true,
+			Self::Code | Self::Rojo => Self::CODE_CLASSES.contains(&class),
+		}
+	}
+
+	/// Whether a connect compares instances of `class`. Rojo scope compares
+	/// everything its projection holds: disk wins every difference, model
+	/// files included
+	pub fn compares_class(&self, class: &str) -> bool {
+		match self {
+			Self::Full | Self::Rojo => true,
 			Self::Code => Self::CODE_CLASSES.contains(&class),
 		}
 	}
+}
+
+/// Environment flag the `rwsync` entry point sets so every command it runs
+/// (and every daemon it starts) serves its project in Rojo scope
+pub const ROJO_COMPAT_ENV: &str = "WSYNC_ROJO_COMPAT";
+
+/// The game a Rojo-scope workspace serves (`rojo_game_id` in its own
+/// `wsync.toml`), when Rojo scope is on and one is recorded
+pub fn rojo_game_id() -> Option<u64> {
+	if !rojo_compat() {
+		return None;
+	}
+
+	let config = Config::new();
+
+	(matches!(config.kind(), ConfigKind::Workspace(_)) && config.rojo_game_id != 0).then_some(config.rojo_game_id)
+}
+
+/// Whether this process serves projects the way Rojo does. Rojo scope is
+/// never on by default and never detected: only the `rwsync` entry point, or
+/// `rojo_compat = true` in the project's own `wsync.toml`, turns it on — the
+/// global config cannot, so no other project is ever affected
+pub fn rojo_compat() -> bool {
+	if std::env::var_os(ROJO_COMPAT_ENV).is_some_and(|value| value == "1") {
+		return true;
+	}
+
+	let config = Config::new();
+
+	config.rojo_compat && matches!(config.kind(), ConfigKind::Workspace(_))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,9 +220,10 @@ pub struct Project {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub syncback: Option<SyncbackSettings>,
 
-	/// Deprecated and ignored: script class + RunContext are fully encoded in
-	/// the file suffix (`.server` / `.client` / `.local` / `.runserver`), so
-	/// there is no script mode to flag. Still parsed so old project files load.
+	/// Ignored outside Rojo scope: WSync's own suffixes (`.server` /
+	/// `.client` / `.local` / `.runserver`) fully encode script class +
+	/// RunContext, so there is no script mode to flag. Rojo scope honors it
+	/// exactly as Rojo does (see [`Project::emit_legacy_scripts`])
 	#[serde(alias = "emitLegacyScripts", skip_serializing_if = "Option::is_none")]
 	pub legacy_scripts: Option<bool>,
 
@@ -188,6 +242,24 @@ impl Project {
 				project_path.display().to_string().bold()
 			)
 		})?;
+
+		// A project file with WSync's own `scope` field is a WSync project (Rojo
+		// itself refuses that field): Rojo scope never serves one, so running
+		// `rwsync` in the wrong directory cannot change how it syncs
+		if project.scope.is_some() && rojo_compat() {
+			bail!(
+				"{} is a WSync project (it sets \"scope\"), not a team Rojo project. Rojo mode only serves Rojo \
+				 projects; use `wsync` here",
+				project_path.display()
+			);
+		}
+
+		// Rojo scope: the game this checkout serves is recorded locally (the
+		// project file is the team's), so the plugin's strict GameId match
+		// finds the daemon for that game's places and no other
+		if project.game_id.is_none() {
+			project.game_id = rojo_game_id();
+		}
 
 		let workspace_dir = project_path.get_parent();
 
@@ -220,9 +292,23 @@ impl Project {
 	}
 
 	/// The project's sync scope (Design §7.0): code-first unless the project
-	/// file explicitly opts into `"scope": "full"`
+	/// file explicitly opts into `"scope": "full"`. Rojo compatibility
+	/// ([`rojo_compat`]) outranks the field: a team's Rojo project file is
+	/// theirs and carries no WSync settings, and `build`/`sourcemap` must
+	/// project it exactly as Rojo would
 	pub fn scope(&self) -> Scope {
+		if rojo_compat() {
+			return Scope::Rojo;
+		}
+
 		Scope::parse(self.scope.as_deref())
+	}
+
+	/// Rojo's `emitLegacyScripts` (default true): whether `.server`/`.client`
+	/// files are the classic `Script`/`LocalScript` or RunContext scripts.
+	/// Only Rojo scope reads it; WSync's own suffixes encode RunContext
+	pub fn emit_legacy_scripts(&self) -> bool {
+		self.legacy_scripts.unwrap_or(true)
 	}
 
 	pub fn is_ts(&self) -> bool {

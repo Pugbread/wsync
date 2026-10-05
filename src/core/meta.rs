@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
 	config::Config,
-	constants::{default_sync_rules, RUNTIME_DIRS},
+	constants::{default_sync_rules, rojo_sync_rules, RUNTIME_DIRS},
 	ext::PathExt,
 	glob::Glob,
 	middleware::Middleware,
@@ -408,6 +408,8 @@ pub struct Context {
 	/// to `Full` (today's behavior); every project-derived context carries
 	/// the project's real scope and children inherit it
 	scope: Scope,
+	/// Rojo's `emitLegacyScripts` for this project file (Rojo scope only)
+	emit_legacy_scripts: bool,
 }
 
 impl Context {
@@ -417,15 +419,23 @@ impl Context {
 			ignore_rules: Vec::new(),
 			syncback_filter: SyncbackFilter::default(),
 			scope: Scope::Full,
+			emit_legacy_scripts: true,
 		}
 	}
 
 	pub fn sync_rules(&self) -> &Vec<SyncRule> {
-		if self.sync_rules.is_empty() {
-			default_sync_rules()
-		} else {
+		if !self.sync_rules.is_empty() {
 			&self.sync_rules
+		} else if self.scope.is_rojo() {
+			rojo_sync_rules(self.emit_legacy_scripts)
+		} else {
+			default_sync_rules()
 		}
+	}
+
+	/// Rojo's `emitLegacyScripts` for the project file this context came from
+	pub fn emit_legacy_scripts(&self) -> bool {
+		self.emit_legacy_scripts
 	}
 
 	pub fn sync_rules_of_type(&self, middleware: &Middleware, syncback: bool) -> Vec<&SyncRule> {
@@ -541,6 +551,7 @@ impl Meta {
 			ignore_rules: IgnoreRule::from_globs(ignore_globs, project.workspace_dir.clone()),
 			syncback_filter,
 			scope: project.scope(),
+			emit_legacy_scripts: project.emit_legacy_scripts(),
 		};
 
 		Self {

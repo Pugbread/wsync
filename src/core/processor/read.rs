@@ -39,7 +39,20 @@ pub fn process_changes(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Option<Changes> {
 			if node_path.is_root() {
 				process_path(path)?
 			} else {
-				match new_snapshot_node(name, path, *node.clone(), node_path.clone(), &meta.context, vfs) {
+				let parent_class = tree
+					.get_instance(id)
+					.and_then(|instance| tree.get_instance(instance.parent()))
+					.map(|parent| parent.class.to_string());
+
+				match new_snapshot_node(
+					name,
+					path,
+					*node.clone(),
+					node_path.clone(),
+					parent_class.as_deref(),
+					&meta.context,
+					vfs,
+				) {
 					Ok(snapshot) => Some(snapshot),
 					Err(err) => {
 						error!("Failed to process changes: {err}, source: {source:?}");

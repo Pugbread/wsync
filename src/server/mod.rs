@@ -236,6 +236,12 @@ impl Server {
 
 		let workspace_dir = self.core.project().workspace_dir.clone();
 
+		// A team Rojo repository: keep WSync's own files (backups, backlog,
+		// sync base, docs) out of the team's git before any is written
+		if self.core.project().scope().is_rojo() {
+			crate::core::helpers::rojo::prepare_workspace(&workspace_dir);
+		}
+
 		let state = AppState {
 			core: self.core.clone(),
 			identity: Arc::new(Identity {

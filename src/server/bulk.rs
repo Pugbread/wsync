@@ -452,6 +452,57 @@ fn to_snapshot(node: &PulledNode, sources: &HashMap<String, Vec<u8>>) -> Result<
 		.with_children(children))
 }
 
+/// Pulls Studio's copy of one instance (with everything under it) and writes
+/// it into `stage_root` through the write middleware under `context` — the
+/// files a Studio → disk write would produce there. Returns the entries
+/// written directly into `stage_root` (the instance's file or folder, and an
+/// adjacent `.meta.json` when it needs one); empty when nothing under the
+/// instance has a file form in `context`'s scope.
+///
+/// Rojo scope keeps these in the backlog before its connect lets disk replace
+/// what Studio holds, so a Studio edit Rojo would discard stays recoverable
+pub async fn stage_studio_copy(
+	state: &AppState,
+	reference: &str,
+	context: &Context,
+	stage_root: &Path,
+) -> Result<Vec<PathBuf>, String> {
+	let value = plugin_request(state, "read_subtree", json!({ "ref": reference }), BULK_OP_TIMEOUT_MS)
+		.await
+		.map_err(|err| format!("read_subtree for {reference} failed: {err}"))?;
+
+	let (pulled, claims) = parse_read_subtree(&value)?;
+	let mut sources: HashMap<String, Vec<u8>> = HashMap::new();
+
+	for (script, claim) in &claims {
+		if claim.bytes > BULK_SCRIPT_MAX_BYTES {
+			return Err(format!("{script} is larger than one transfer carries"));
+		}
+
+		sources.insert(script.clone(), pull_source(state, script, claim).await?);
+	}
+
+	// The pulled instance is staged as the one child of a scratch folder
+	let wrapper = PulledNode {
+		id: util::format_ref(Ref::new()),
+		name: String::new(),
+		class: String::from("Folder"),
+		properties: Map::new(),
+		children: vec![pulled],
+	};
+
+	materialize_stage(stage_root, "Studio", "Folder", &wrapper, &sources, context)?;
+
+	let mut written: Vec<PathBuf> = fs::read_dir(stage_root)
+		.map_err(|err| format!("failed to read {}: {err}", stage_root.display()))?
+		.filter_map(|entry| entry.ok().map(|entry| entry.path()))
+		.collect();
+
+	written.sort();
+
+	Ok(written)
+}
+
 // Keep Studio: staging, fencing, swapping
 
 /// Studio-first apply options (Design §7.0, three-way since the sync base):

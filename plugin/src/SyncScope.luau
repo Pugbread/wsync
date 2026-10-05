@@ -11,6 +11,13 @@
 --     auto-applies Studio → disk after the compare commit.
 --   * `full` — the legacy power-user projection; the pre-ruling resolver flow
 --     and settings semantics stay as they were.
+--   * `rojo` — a team's Rojo 7 repository served the way Rojo serves it:
+--     one-way, disk → Studio. The whole projection reaches Studio and disk
+--     wins at connect (the daemon decides), Studio-only children are removed
+--     unless `keepUnknowns` (Rojo's `ignoreUnknownInstances`) says otherwise,
+--     and only properties the disk snapshot names are compared — Rojo never
+--     resets what its files do not mention. No watcher, no syncback, no
+--     prompts.
 --
 -- This module is the single owner of the allowlist, the current session's
 -- scope, the fixed-value resolution for the settings §7.0 retires, and the
@@ -22,7 +29,7 @@
 
 local SyncScope = {}
 
-export type Scope = "code" | "full"
+export type Scope = "code" | "full" | "rojo"
 
 --- The code-scope class allowlist (pinned): the only classes that sync when
 --- the daemon declares `scope: "code"`. `Folder` is unconditional — empty
@@ -47,10 +54,14 @@ SyncScope.CODE_CLASSES = {
 
 local current: Scope = "full"
 
---- Map a hello `scope` field onto a scope: only an explicit `"code"` opts in;
---- absent or anything else means full (pinned contract).
+--- Map a hello `scope` field onto a scope: only an explicit `"code"` or
+--- `"rojo"` opts in; absent or anything else means full (pinned contract).
 function SyncScope.normalize(value: any): Scope
-	return if value == "code" then "code" else "full"
+	if value == "code" or value == "rojo" then
+		return value
+	end
+
+	return "full"
 end
 
 --- Stamp the session scope (Core, right after the transport hello resolves).
@@ -69,6 +80,27 @@ end
 
 function SyncScope.isCode(): boolean
 	return current == "code"
+end
+
+function SyncScope.isRojo(): boolean
+	return current == "rojo"
+end
+
+--- Whether Studio-side instances of this class are pushed to the daemon
+--- (live syncback). Code and Rojo scope push the code classes only — Rojo's
+--- files carry nothing else; full scope pushes everything.
+function SyncScope.syncsBackClass(className: string?): boolean
+	if current == "full" then
+		return true
+	end
+
+	return SyncScope.isCodeClass(className)
+end
+
+--- Whether a connect diff resets a property the disk snapshot does not name
+--- to its default. Rojo never touches a property its files do not mention.
+function SyncScope.resetsUnnamedProperties(): boolean
+	return current ~= "rojo"
 end
 
 --- Is this class inside the code-scope allowlist?
@@ -155,8 +187,9 @@ end
 --- values because `false` is a legitimate fixed value (SyncbackProperties).
 function SyncScope.resolveRetired(setting: string, scope: Scope): (boolean, any)
 	if setting == "TwoWaySync" then
-		-- Two-way sync is the product's point; never off.
-		return true, true
+		-- Two-way sync is the product's point — except on Rojo scope, which is
+		-- one-way like Rojo itself: nothing in Studio is ever sent to disk.
+		return true, scope ~= "rojo"
 	elseif setting == "InitialSyncPriority" then
 		-- Only the full-scope legacy resolver path reads it; fixed "Server".
 		return true, "Server"
@@ -168,16 +201,18 @@ function SyncScope.resolveRetired(setting: string, scope: Scope): (boolean, any)
 		return true, true
 	elseif setting == "OnlyCodeMode" then
 		-- Superseded by the hello scope — derived, never stored.
-		return true, scope == "code"
+		return true, scope ~= "full"
 	elseif setting == "DisplayPrompts" then
 		-- A code-scope connect never prompts (discovery's strict GameId match
-		-- replaced the mismatch prompt); the full-scope legacy flow keeps the
-		-- pre-ruling default.
-		return true, if scope == "code" then "Never" else "Always"
+		-- replaced the mismatch prompt), and Rojo scope syncs like Rojo — a
+		-- `git pull` of fifty files must not stop at a dialog; the full-scope
+		-- legacy flow keeps the pre-ruling default.
+		return true, if scope == "full" then "Always" else "Never"
 	elseif setting == "ChangesThreshold" then
-		-- Ignored on code scope: incoming syncs auto-apply (the daemon-side
-		-- conflict engine is the guard). Full scope keeps the default gate.
-		return true, if scope == "code" then math.huge else 5
+		-- Ignored on code and Rojo scope: incoming syncs auto-apply (the
+		-- daemon-side conflict engine is the guard). Full scope keeps the
+		-- default gate.
+		return true, if scope == "full" then 5 else math.huge
 	elseif setting == "KeepUnknowns" then
 		-- Effectively true on code scope — non-code instances are never
 		-- deleted, guaranteed structurally by the allowlist. Full scope keeps

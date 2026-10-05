@@ -209,7 +209,12 @@ fn answer_meta(core: &Core, args: &Value) -> Result<Value, OpFailure> {
 		"sourcePaths": source_paths(&tree, id, &workspace_dir),
 	});
 
-	if let Some(middleware) = Middleware::from_class(&instance.class, None) {
+	let mut properties = instance.properties.clone();
+
+	if let Some(middleware) = tree
+		.get_meta(id)
+		.and_then(|meta| Middleware::from_class_in(&meta.context, &instance.class, Some(&mut properties)))
+	{
 		value["middleware"] = json!(middleware.to_string());
 	}
 

@@ -76,6 +76,37 @@ do
 	expect(not SyncScope.isCode(), "reset returns to full")
 end
 
+print("rule: rojo scope")
+do
+	expect(SyncScope.normalize("rojo") == "rojo", "'rojo' opts in")
+
+	SyncScope.set("rojo")
+	expect(SyncScope.isRojo() and not SyncScope.isCode(), "rojo is its own scope, not code")
+	expect(not SyncScope.resetsUnnamedProperties(), "a property disk does not name is left alone")
+	expect(SyncScope.syncsBackClass("ModuleScript"), "scripts sync back")
+	expect(SyncScope.syncsBackClass("Folder"), "folders sync back")
+	expect(not SyncScope.syncsBackClass("Part"), "other classes stay in Studio")
+
+	local _, prompts = SyncScope.resolveRetired("DisplayPrompts", "rojo")
+	local _, threshold = SyncScope.resolveRetired("ChangesThreshold", "rojo")
+	local _, keepUnknowns = SyncScope.resolveRetired("KeepUnknowns", "rojo")
+
+	expect(prompts == "Never", "a big git pull never stops at a prompt")
+	expect(threshold == math.huge, "no change threshold")
+	expect(keepUnknowns == false, "keepUnknowns comes from the project, as in Rojo")
+
+	local _, twoWay = SyncScope.resolveRetired("TwoWaySync", "rojo")
+	local _, twoWayCode = SyncScope.resolveRetired("TwoWaySync", "code")
+
+	expect(twoWay == false, "rojo scope is one-way: nothing in Studio is sent to disk")
+	expect(twoWayCode == true, "code scope stays two-way")
+
+	SyncScope.set("full")
+	expect(SyncScope.resetsUnnamedProperties(), "full scope still resets")
+	expect(SyncScope.syncsBackClass("Part"), "full scope syncs everything back")
+	SyncScope.reset()
+end
+
 print("rule: code-scope allowlist")
 do
 	for _, class in
