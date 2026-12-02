@@ -234,7 +234,11 @@ impl Server {
 		let listener = tokio::net::TcpListener::bind(bind_address).await?;
 		let port = listener.local_addr().map(|address| address.port()).unwrap_or(self.port);
 
-		let workspace_dir = self.core.project().workspace_dir.clone();
+		let (workspace_dir, project_state_dir) = {
+			let project = self.core.project();
+
+			(project.workspace_dir.clone(), project.state_dir())
+		};
 
 		let state = AppState {
 			core: self.core.clone(),
@@ -249,13 +253,16 @@ impl Server {
 			lifecycle: Arc::new(lifecycle::Lifecycle::new(self.identity.control_token.is_some())),
 			divergence: Arc::new(divergence::Divergence::new()),
 			// A pending disk review (Design §7.0) persists across restarts
-			backlog: Arc::new(backlog::BacklogStore::load(&workspace_dir)),
+			backlog: Arc::new(backlog::BacklogStore::load_in(&workspace_dir, &project_state_dir)),
 			// What both sides last agreed on, so a connect after a restart can
 			// tell which side moved (the three-way connect)
-			sync_base: Arc::new(sync_base::SyncBase::load(&workspace_dir)),
+			sync_base: Arc::new(sync_base::SyncBase::load(&project_state_dir)),
 			// A daemon that died applying a connect leaves a marker behind;
 			// finding one starts this boot in safe mode
-			crash_guard: Arc::new(crash_guard::CrashGuard::load(&workspace_dir, &self.identity.boot_id)),
+			crash_guard: Arc::new(crash_guard::CrashGuard::load(
+				&project_state_dir,
+				&self.identity.boot_id,
+			)),
 			audit: Arc::new(audit::WritesLog::new(&self.resolve_state_dir())),
 		};
 

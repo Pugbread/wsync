@@ -170,6 +170,12 @@ pub fn auto_refresh_on_connect(core: Arc<Core>) {
 	tokio::task::spawn_blocking(move || {
 		let project_path = core.project().path.clone();
 
+		// The workspace docs describe the game through its main project file;
+		// every place rewriting them on connect would have them flip-flop
+		if core.project().is_additional_place() {
+			return;
+		}
+
 		if !debounce_allows(&project_path) {
 			debug!(
 				"Skipping the agent-doc auto-refresh for {} (refreshed under {}s ago)",

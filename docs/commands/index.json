@@ -4,6 +4,7 @@
     "plugin",
     "auth",
     "daemon",
+    "place",
     "commands",
     "context",
     "capabilities",

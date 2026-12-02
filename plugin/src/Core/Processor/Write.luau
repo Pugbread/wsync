@@ -7,6 +7,8 @@ local Util = require(WSync.Util)
 local Types = require(WSync.Types)
 local Config = require(WSync.Config)
 
+local SyncScope = require(WSync.SyncScope)
+
 local equals = require(WSync.Helpers.equals)
 
 local Error = require(script.Parent.Parent.Error)
@@ -560,6 +562,59 @@ function WriteProcessor:swapInstance(id: Types.Ref, instance: Instance, replacem
 	instance:Destroy()
 end
 
+--- Whether a folder holds anything disk knows nothing about: models, values,
+--- scripts opted out of syncing. Scripts are not looked into — what is parented
+--- to a script belongs to it and goes with it.
+local function holdsStudioContent(folder: Instance): boolean
+	for _, child in folder:GetChildren() do
+		if ReadProcessor.isExcluded(child) or not SyncScope.isCodeClass(child.ClassName) then
+			return true
+		end
+
+		if child.ClassName == "Folder" and holdsStudioContent(child) then
+			return true
+		end
+	end
+
+	return false
+end
+
+--- Take the synced part out of a folder, leaving the Studio-only content and
+--- the folders it sits in.
+local function removeSyncedContent(folder: Instance)
+	for _, child in folder:GetChildren() do
+		if ReadProcessor.isExcluded(child) or not SyncScope.isCodeClass(child.ClassName) then
+			continue
+		end
+
+		if child.ClassName == "Folder" and holdsStudioContent(child) then
+			removeSyncedContent(child)
+		else
+			child.Parent = nil
+		end
+	end
+end
+
+--- Code scope only carries folders and scripts, so a folder deleted on disk
+--- says nothing about the models inside it here — and with several places
+--- sharing the files, it may be another place's folder that was deleted.
+--- Returns whether the removal was handled this way.
+function WriteProcessor:__keepStudioContent(instance: Instance): boolean
+	if not SyncScope.isCode() or instance.ClassName ~= "Folder" or not holdsStudioContent(instance) then
+		return false
+	end
+
+	self.tree:removeSubtree(instance)
+	removeSyncedContent(instance)
+
+	Log.warn(
+		`Folder {pathOf(instance) or instance.Name} was deleted on disk, but it holds Studio-only content: `
+			.. "its scripts were removed, the rest was kept"
+	)
+
+	return true
+end
+
 function WriteProcessor:applyRemoval(object: Types.Ref | Instance): Instance?
 	Log.trace("Applying removal of", object)
 
@@ -569,6 +624,10 @@ function WriteProcessor:applyRemoval(object: Types.Ref | Instance): Instance?
 	-- addition that re-syncs them skips every still-tracked child
 	if typeof(object) == "Instance" then
 		if not Dom.isCreatable(object.ClassName) then
+			return
+		end
+
+		if self:__keepStudioContent(object) then
 			return
 		end
 
@@ -589,6 +648,10 @@ function WriteProcessor:applyRemoval(object: Types.Ref | Instance): Instance?
 			local err = Error.new(Error.NotRemovable, instance.ClassName)
 			Log.warn(err)
 
+			return
+		end
+
+		if self:__keepStudioContent(instance) then
 			return
 		end
 

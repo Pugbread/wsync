@@ -120,6 +120,10 @@ pub const RUNTIME_DIRS: [&str; 3] = [".wsync-backups", ".wsync-artifacts", ".wsy
 /// The per-project backup root for fenced Keep-Studio applies (Design §7.4-A)
 pub const BACKUPS_DIR: &str = ".wsync-backups";
 
+/// Directory under [`BACKUPS_DIR`] holding one state directory per additional
+/// place of a multi-place game
+pub const PLACES_DIR: &str = "places";
+
 /// Marker file inside a transfer's backup directory proving the transfer
 /// completed; only marked directories are ever pruned
 pub const BACKUP_COMPLETE_MARKER: &str = "complete.json";

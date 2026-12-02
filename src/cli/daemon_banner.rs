@@ -44,7 +44,7 @@ pub const OPT_OUT_ENV: &str = "WSYNC_NO_DAEMON_BANNER";
 /// Top-level commands that never get the banner
 const SKIPPED: &[&str] = &[
 	// Lifecycle: these start, stop or report the daemon themselves
-	"daemon", "serve", "status", "stop", // Project-less or pre-project surface
+	"daemon", "serve", "status", "stop", "place", // Project-less or pre-project surface
 	"init", "install", "update", "plugin", "config", "auth", "doc", "commands", "version",
 	// Legacy commands addressed to a `wsync serve` session, not the project
 	"studio", "debug", "exec",

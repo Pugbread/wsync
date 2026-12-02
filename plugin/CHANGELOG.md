@@ -21,6 +21,14 @@ History prior to the fork lives in
   paste keep their ChangeHistory recordings, so a daemon-driven bulk pull
   and a paste are still one Studio undo each
 
+### Multi-place games
+
+- Discovery no longer matches a daemon whose `placeIds` leave this place out,
+  and a manual connect to one is refused on code scope
+- A folder deleted on disk keeps the models and other Studio-only content inside
+  it; only its scripts and folders are removed (code scope)
+- A refusal from the daemon or the app is shown with the reason it gave
+
 ### Agent interface corrections
 
 - Validate live tagged values against the generated canonical schema, with

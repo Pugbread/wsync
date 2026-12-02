@@ -2,7 +2,7 @@
 
 # wsync command reference
 
-68 commands in 15 categories. Every entry is generated from one JSON file
+69 commands in 15 categories. Every entry is generated from one JSON file
 under `docs/commands/`; edit the JSON and re-run `node scripts/build-command-docs.mjs`.
 
 `wsync commands [name] [--compact]` serves this same registry from the binary, and the desktop
@@ -10,7 +10,7 @@ Docs view renders it from `docs/client-commands.generated.json`.
 
 ## Contents
 
-- [Project setup](#project-setup) (3) — `init`, `plugin`, `auth`
+- [Project setup](#project-setup) (4) — `init`, `plugin`, `auth`, `place`
 - [Daemon](#daemon) (3) — `daemon`, `serve`, `stop`
 - [Command registry](#command-registry) (3) — `commands`, `context`, `plan`
 - [Agent runtime](#agent-runtime) (4) — `capabilities`, `capture`, `playtest`, `run`
@@ -119,6 +119,41 @@ wsync auth clear --raw
 - `auth set` requires exactly one of `--from-stdin`, `--file`, or `--from-env`; the credential itself is never accepted in argv and is never logged.
 - Secrets resolve to the OS keychain first. The CLI fallback store uses a private per-user data directory with mode 0600 on Unix; it is filesystem-permission protected, not an OS keychain.
 - `upload` and `monetization` discover this store before falling back to `--api-key-env` and then to the `ROBLOX_API_KEY`, `CLOUD_API_KEY`, and `ROBLOX_OPEN_CLOUD_API_KEY` environment variables.
+
+---
+
+### `wsync place`
+
+Lists and adds the places of a multi-place game that share one code folder, and shows which places have not received the latest code yet.
+
+**Usage**
+
+```sh
+wsync place [list|add <place-id> --name <name> [--own <root,...>]] [--project <path>] [--raw]
+```
+
+**Subcommands**
+
+- `list` — safety `read-only`, requires `project`
+- `add` — safety `mutates-disk`, requires `project`
+
+**Examples**
+
+```sh
+wsync place --project .
+wsync place list --project . --raw
+wsync place add 124526417915223 --name game --project .
+wsync place add 124526417915223 --name game --own Workspace,Lighting,ServerStorage --project .
+```
+
+**Notes**
+
+- Each place is one project file in the same folder: `default.project.json` for the main place, `<name>.project.json` for every other one, each served by its own daemon (`wsync daemon start --project <name>.project.json`, or the desktop app when the plugin asks for the place). Live commands address a place by its project file.
+- Every root is shared by default except `Workspace` and `Lighting`, which the place keeps in `places/<name>/`. `--own` replaces that pair. Only the folders and scripts of a root sync; models and other instances stay in each place's Studio file.
+- Shared roots are the same files for every place. An edit on disk reaches every open place at once and a closed one when it next connects; an edit made in one place's Studio reaches the others through disk. A deletion travels the same way, but a deleted folder that holds models or other Studio-only content keeps that content in each place. Receiving code does not save or publish the Roblox place: do that in Studio.
+- On its first connect a new place takes the shared roots from disk and writes nothing to them. Scripts it had its own version of are first saved, pinned, in that place's backlog (`wsync backlog list --project <name>.project.json`, reason `place-joined`); scripts only it has stay in its Studio and become shared on its next connect. Delete them or give them `AvoidSync = true` before that if they should not be.
+- `list` compares the files on disk with what each place last agreed to, so `behind` names what a place will receive when it connects. `--raw` reports it as `outdated` (null when the place never connected).
+- A code-scope daemon only syncs with the places its project lists in `placeIds`; any other place of the game is refused before anything is applied.
 
 ---
 
@@ -668,8 +703,8 @@ wsync backlog drop --all --project .
 
 **Notes**
 
-- A connect never asks. It compares every difference with the last state both sides agreed on (the sync base in `.wsync-backups/sync-base.json`): a side that did not change yields to the side that did, so edits, new files and deletions made on disk while the daemon was down are pushed to Studio, and Studio-side changes are written to disk. Only when both sides changed the same script — or there is no base yet, or it belongs to another place — does Studio win, and a mid-session clash resolves the same way.
-- The guard for those cases is this backlog. Whenever disk content would be overwritten or dropped, its bytes move to `.wsync-backups/backlog/` first, recorded with the path they came from and whether they lost to a connect or to a later conflict. A file Studio deleted since the last sync also leaves the disk through the backlog.
+- A connect never asks. It compares every difference with the last state both sides agreed on (the sync base in `.wsync-backups/sync-base.json`): a side that did not change yields to the side that did, so edits, new files and deletions made on disk while the daemon was down are pushed to Studio, and Studio-side changes are written to disk. A Studio that comes back at a state it had before the last sync (closed without saving) counts as behind, so the disk wins there too. Only when both sides changed the same script — or there is no base yet — does Studio win, and a mid-session clash resolves the same way.
+- The guard for those cases is this backlog. Whenever disk content would be overwritten or dropped, its bytes move to `.wsync-backups/backlog/` first, recorded with the path they came from and whether they lost to a connect or to a later conflict. A file Studio deleted since the last sync also leaves the disk through the backlog. An additional place of a multi-place game has its own backlog, addressed by its project file; its `place-joined` entries are the versions of shared scripts that place had before it took the shared ones (see `wsync place`).
 - `diff <id>` shows an entry against the file at its path now (unified diff; `--raw` returns both texts).
 - `restore <id>` writes an entry back to its project path and pushes it to Studio. It needs a connected Studio plugin, so the restore reaches Studio rather than waiting on disk.
 - Entries expire `backlog_ttl_hours` (24 by default) after capture and are swept on every read, so an expiry never depends on the app being open. `pin <id>` keeps an entry until it is restored or dropped; `unpin <id>` lets it expire again. Capturing bytes identical to an entry already held for the same path refreshes that entry instead of adding a copy; `list` shows a path's older versions under its newest one.

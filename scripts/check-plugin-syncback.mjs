@@ -58,6 +58,7 @@ const MODULES = {
 	Watcher: "Watcher.luau",
 	DivergenceProtocol: "Core/Divergence/Protocol.luau",
 	DraftRequire: "Remote/DraftRequire.luau",
+	Policy: "Discovery/Policy.luau",
 };
 
 const SPEC = {

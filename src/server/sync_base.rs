@@ -26,6 +26,12 @@
 //! never delivered therefore cannot be recorded as agreed. Parked conflicts
 //! keep their previous base.
 //!
+//! The base also remembers what it *replaced*: for a while, the states each
+//! path had before (`Superseded`). A Studio that was closed without saving
+//! reopens at one of those, which by the base alone reads as "only Studio
+//! moved" — and would undo work that had already been synced, in every place
+//! that shares the file. Studio back at a superseded state is behind, not ahead.
+//!
 //! A base belongs to one place. It records the place the plugin reported, and a
 //! connect from a different place ignores it rather than reading every
 //! difference as a deletion.
@@ -42,7 +48,7 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{constants::BACKUPS_DIR, core::tree::Tree, lock, server::AppState, util, Properties};
+use crate::{core::tree::Tree, lock, server::AppState, util, Properties};
 
 /// The persisted base, inside `.wsync-backups` so it is never projected
 const BASE_FILE: &str = "sync-base.json";
@@ -215,6 +221,35 @@ pub fn ambiguous_paths(tree: &Tree) -> BTreeSet<String> {
 	ambiguous
 }
 
+/// A state a path had before the current base (`None`: it did not exist)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Superseded {
+	at: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	key: Option<Key>,
+}
+
+/// How long, and how many per path, superseded states are remembered
+const SUPERSEDED_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
+const SUPERSEDED_PER_PATH: usize = 16;
+
+type SupersededMap = BTreeMap<String, Vec<Superseded>>;
+
+/// The Studio side of a difference the disk won: what Studio reopens at if
+/// this session is never saved
+pub type Outdated = (String, Option<Key>);
+
+fn supersede(map: &mut SupersededMap, path: &str, key: Option<Key>, at: u64) {
+	let states = map.entry(path.to_owned()).or_default();
+
+	states.retain(|state| state.key != key);
+	states.push(Superseded { at, key });
+
+	let excess = states.len().saturating_sub(SUPERSEDED_PER_PATH);
+
+	states.drain(..excess);
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
@@ -225,6 +260,8 @@ struct Stored {
 	entries: BTreeMap<String, Key>,
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	ambiguous: BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	superseded: SupersededMap,
 }
 
 /// What a lookup in the base found
@@ -243,12 +280,35 @@ pub enum Lookup<'a> {
 pub struct BaseView {
 	entries: BTreeMap<String, Key>,
 	ambiguous: BTreeSet<String>,
+	superseded: SupersededMap,
 }
 
 impl BaseView {
 	#[cfg(test)]
 	pub fn from_entries(entries: BTreeMap<String, Key>, ambiguous: BTreeSet<String>) -> Self {
-		Self { entries, ambiguous }
+		Self {
+			entries,
+			ambiguous,
+			superseded: SupersededMap::new(),
+		}
+	}
+
+	#[cfg(test)]
+	pub fn with_superseded(mut self, path: &str, key: Option<Key>) -> Self {
+		supersede(&mut self.superseded, path, key, now_seconds());
+		self
+	}
+
+	/// Whether `key` (`None`: absent) is a state `path` had before the base
+	/// moved past it, so a side still at it has not seen the newer one
+	pub fn is_superseded(&self, path: &str, key: Option<&Key>) -> bool {
+		let oldest = now_seconds().saturating_sub(SUPERSEDED_TTL_SECONDS);
+
+		self.superseded.get(path).is_some_and(|states| {
+			states
+				.iter()
+				.any(|state| state.at >= oldest && state.key.as_ref() == key)
+		})
 	}
 
 	pub fn lookup(&self, path: &str) -> Lookup<'_> {
@@ -260,6 +320,18 @@ impl BaseView {
 			Some(key) => Lookup::Known(key),
 			None => Lookup::Absent,
 		}
+	}
+
+	/// Paths whose state in `snapshot` is not the agreed one, in order
+	pub fn differences(&self, snapshot: &Snapshot) -> Vec<String> {
+		let paths: BTreeSet<&String> = self.entries.keys().chain(snapshot.entries.keys()).collect();
+
+		paths
+			.into_iter()
+			.filter(|path| !self.ambiguous.contains(*path) && !snapshot.ambiguous.contains(*path))
+			.filter(|path| self.entries.get(*path) != snapshot.entries.get(*path))
+			.cloned()
+			.collect()
 	}
 
 	/// Every base entry strictly below `path`, keyed relative to it. `None`
@@ -325,8 +397,8 @@ fn now_seconds() -> u64 {
 }
 
 impl SyncBase {
-	pub fn load(workspace_dir: &Path) -> Self {
-		let file = workspace_dir.join(BACKUPS_DIR).join(BASE_FILE);
+	pub fn load(state_dir: &Path) -> Self {
+		let file = state_dir.join(BASE_FILE);
 
 		let stored = match fs::read_to_string(&file) {
 			Ok(contents) => match serde_json::from_str::<Stored>(&contents) {
@@ -386,6 +458,17 @@ impl SyncBase {
 		Some(BaseView {
 			entries: stored.entries.clone(),
 			ambiguous: stored.ambiguous.clone(),
+			superseded: stored.superseded.clone(),
+		})
+	}
+
+	/// The recorded base whatever place it belongs to — for reporting only, a
+	/// connect goes through [`SyncBase::view`]
+	pub fn recorded(&self) -> Option<BaseView> {
+		lock!(self.inner).stored.as_ref().map(|stored| BaseView {
+			entries: stored.entries.clone(),
+			ambiguous: stored.ambiguous.clone(),
+			superseded: SupersededMap::new(),
 		})
 	}
 
@@ -411,11 +494,22 @@ impl SyncBase {
 	/// A connect committed: `snapshot` is the agreed state (its held paths
 	/// keep their previous base) and the synced session starts. `settle`
 	/// makes the next tick take a fresh snapshot even if the tree did not
-	/// move, so held paths catch up once the session proves it survived them
-	pub fn commit(&self, snapshot: Snapshot, generation: u64, settle: bool) {
+	/// move, so held paths catch up once the session proves it survived them.
+	/// `outdated` is what Studio held where the disk won
+	pub fn commit(&self, snapshot: Snapshot, outdated: Vec<Outdated>, generation: u64, settle: bool) {
 		let mut inner = lock!(self.inner);
 
-		let stored = merge(inner.stored.as_ref(), snapshot, inner.place);
+		// Another place's base is not this place's past
+		let previous = inner
+			.stored
+			.as_ref()
+			.filter(|stored| stored.place.is_none() || inner.place.is_none() || stored.place == inner.place);
+
+		let mut stored = merge(previous, snapshot, inner.place);
+
+		for (path, key) in outdated {
+			supersede(&mut stored.superseded, &path, key, stored.saved_at);
+		}
 
 		self.persist(&stored);
 
@@ -572,12 +666,38 @@ fn merge(previous: Option<&Stored>, snapshot: Snapshot, place: Option<Place>) ->
 		}
 	}
 
+	let now = now_seconds();
+	let mut superseded = previous.map(|previous| previous.superseded.clone()).unwrap_or_default();
+
+	if let Some(previous) = previous {
+		for (path, key) in &previous.entries {
+			if entries.get(path) != Some(key) && !snapshot.ambiguous.contains(path) {
+				supersede(&mut superseded, path, Some(key.clone()), now);
+			}
+		}
+
+		for path in entries.keys() {
+			if !previous.entries.contains_key(path) && !previous.ambiguous.contains(path) {
+				supersede(&mut superseded, path, None, now);
+			}
+		}
+	}
+
+	let oldest = now.saturating_sub(SUPERSEDED_TTL_SECONDS);
+
+	superseded.retain(|path, states| {
+		// The current state is not a past one, whatever it was before
+		states.retain(|state| state.at >= oldest && state.key.as_ref() != entries.get(path));
+		!states.is_empty()
+	});
+
 	Stored {
 		version: BASE_VERSION,
 		place: place.or_else(|| previous.and_then(|previous| previous.place)),
-		saved_at: now_seconds(),
+		saved_at: now,
 		entries,
 		ambiguous: snapshot.ambiguous,
+		superseded,
 	}
 }
 
@@ -668,7 +788,12 @@ mod tests {
 		assert!(base.view(Some(place(1))).is_none());
 
 		base.begin_compare(Some(place(1)));
-		base.commit(snapshot(&[("SSS/A", key("ModuleScript", Some("a")))]), 1, false);
+		base.commit(
+			snapshot(&[("SSS/A", key("ModuleScript", Some("a")))]),
+			Vec::new(),
+			1,
+			false,
+		);
 
 		assert!(base.is_synced());
 
@@ -688,7 +813,12 @@ mod tests {
 		let base = SyncBase::load(dir.path());
 
 		base.begin_compare(Some(place(1)));
-		base.commit(snapshot(&[("SSS/A", key("ModuleScript", Some("a")))]), 1, false);
+		base.commit(
+			snapshot(&[("SSS/A", key("ModuleScript", Some("a")))]),
+			Vec::new(),
+			1,
+			false,
+		);
 
 		// Tree moved: the snapshot is taken but not yet committed
 		base.tick(2, true, || (snapshot(&[("SSS/A", key("ModuleScript", Some("a2")))]), 2));
@@ -718,7 +848,7 @@ mod tests {
 		let base = SyncBase::load(dir.path());
 
 		base.begin_compare(None);
-		base.commit(Snapshot::default(), 5, false);
+		base.commit(Snapshot::default(), Vec::new(), 5, false);
 
 		base.on_disconnect(5);
 		base.on_reconnect(5);
@@ -739,6 +869,7 @@ mod tests {
 				.into_iter()
 				.collect(),
 			ambiguous: BTreeSet::new(),
+			superseded: SupersededMap::new(),
 		};
 
 		let mut next = snapshot(&[("SSS/B", key("ModuleScript", Some("b")))]);

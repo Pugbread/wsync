@@ -262,8 +262,16 @@ pub fn scratch_project_scoped(tree: Value, files: &[(&str, &str)], scope: Option
 /// (home of `writes.log`) is pinned inside the scratch dir at `state/`, so
 /// audit assertions stay hermetic
 pub fn start_daemon_in(dir: TempDir) -> TestDaemon {
-	let root = dir.path().canonicalize().unwrap();
-	let project = Project::load(&root.join("default.project.json")).unwrap();
+	let project_file = dir.path().canonicalize().unwrap().join("default.project.json");
+
+	start_daemon_for(dir, &project_file)
+}
+
+/// Boots a daemon for one project file. `dir` is only kept alive: for a second
+/// daemon in a workspace the first one owns, pass any scratch dir
+pub fn start_daemon_for(dir: TempDir, project_file: &std::path::Path) -> TestDaemon {
+	let root = project_file.parent().unwrap().to_owned();
+	let project = Project::load(project_file).unwrap();
 	let core = std::sync::Arc::new(Core::new(project, true).unwrap());
 
 	let boot_id = uuid::Uuid::new_v4().to_string();

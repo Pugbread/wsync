@@ -29,6 +29,21 @@ pub enum Winner {
 	StudioKeepDisk,
 	/// Disk's state is pushed to Studio
 	Disk,
+	/// Neither side changes: the instance stays in Studio and off the disk
+	/// until the next connect
+	LeaveInStudio,
+}
+
+/// The first connect of an additional place, for a root it shares with the
+/// game's other places. Disk is what those places already agree on, so it wins
+/// outright and nothing this place holds reaches the shared files. What only
+/// this place has is left alone rather than deleted: from the next connect on
+/// it counts as created here, and is shared like any other new script
+pub fn classify_first_shared(state: State) -> Winner {
+	match state {
+		State::OnlyOnDisk | State::Differs => Winner::Disk,
+		State::MissingOnDisk => Winner::LeaveInStudio,
+	}
 }
 
 /// One difference, with what each side looks like now
@@ -64,6 +79,10 @@ pub fn classify(base: Option<&BaseView>, input: &Input) -> Winner {
 
 	if input.ambiguous {
 		return studio_first;
+	}
+
+	if studio_is_behind(base, input) {
+		return Winner::Disk;
 	}
 
 	let agreed = match base.lookup(input.instance_path) {
@@ -127,6 +146,33 @@ pub fn classify(base: Option<&BaseView>, input: &Input) -> Winner {
 			} else {
 				Winner::Studio
 			}
+		}
+	}
+}
+
+/// Whether Studio is at a state the base already moved past — a place closed
+/// without saving reopens there. That is not a Studio edit, however much it
+/// differs from the base
+fn studio_is_behind(base: &BaseView, input: &Input) -> bool {
+	match input.state {
+		State::OnlyOnDisk => base.is_superseded(input.instance_path, None),
+
+		State::Differs => input
+			.studio
+			.is_some_and(|key| base.is_superseded(input.instance_path, Some(key))),
+
+		// Gone from disk and back in Studio: only the old copy if everything
+		// under it is old too
+		State::MissingOnDisk => {
+			let (Some(studio), Some(descendants)) = (input.studio, input.studio_descendants) else {
+				return false;
+			};
+
+			base.is_superseded(input.instance_path, Some(studio))
+				&& descendants.iter().all(|(path, key)| {
+					key.as_ref()
+						.is_some_and(|key| base.is_superseded(&format!("{}/{path}", input.instance_path), Some(key)))
+				})
 		}
 	}
 }
@@ -298,6 +344,55 @@ mod tests {
 			classify(Some(&base), &input(State::MissingOnDisk, "S/New", None, Some(&new))),
 			Winner::Studio
 		);
+	}
+
+	#[test]
+	fn a_studio_reopened_without_saving_is_behind_not_ahead() {
+		let v1 = script("v1");
+		let v2 = script("v2");
+		let edit = script("a real Studio edit");
+
+		// Disk moved v1 -> v2, Studio took it and was closed unsaved
+		let base = base(&[("S/A", v2.clone()), ("S/New", v2.clone())])
+			.with_superseded("S/A", Some(v1.clone()))
+			.with_superseded("S/New", None)
+			.with_superseded("S/Gone", Some(v1.clone()));
+
+		assert_eq!(
+			classify(Some(&base), &input(State::Differs, "S/A", Some(&v2), Some(&v1))),
+			Winner::Disk
+		);
+		assert_eq!(
+			classify(Some(&base), &input(State::Differs, "S/A", Some(&v2), Some(&edit))),
+			Winner::Studio,
+			"a state never synced before is a real edit"
+		);
+		assert_eq!(
+			classify(Some(&base), &input(State::OnlyOnDisk, "S/New", Some(&v2), None)),
+			Winner::Disk,
+			"created on disk, never saved in Studio"
+		);
+
+		let nothing = BTreeMap::new();
+		let grown: BTreeMap<String, Option<Key>> = [("New".into(), Some(edit.clone()))].into();
+		let mut gone = input(State::MissingOnDisk, "S/Gone", None, Some(&v1));
+
+		gone.studio_descendants = Some(&nothing);
+		assert_eq!(
+			classify(Some(&base), &gone),
+			Winner::Disk,
+			"the deletion was never saved"
+		);
+
+		gone.studio_descendants = Some(&grown);
+		assert_eq!(classify(Some(&base), &gone), Winner::Studio, "it holds something new");
+	}
+
+	#[test]
+	fn the_first_connect_of_a_place_never_writes_shared_roots() {
+		assert_eq!(classify_first_shared(State::Differs), Winner::Disk);
+		assert_eq!(classify_first_shared(State::OnlyOnDisk), Winner::Disk);
+		assert_eq!(classify_first_shared(State::MissingOnDisk), Winner::LeaveInStudio);
 	}
 
 	#[test]

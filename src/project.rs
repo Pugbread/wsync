@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
 	config::Config,
+	constants::{BACKUPS_DIR, PLACES_DIR},
 	core::{
 		meta::{NodePath, SyncRule},
 		tree::Tree,
@@ -150,6 +151,12 @@ pub struct Project {
 	pub game_id: Option<u64>,
 	#[serde(alias = "servePlaceIds", default, skip_serializing_if = "Vec::is_empty")]
 	pub place_ids: Vec<u64>,
+	/// WSync extension (Design §4.5): the roots this place shares with the
+	/// game's other places. Their code lives on disk, so the place's first
+	/// connect takes it from there instead of writing Studio's copy over it.
+	/// Set on the project file of every additional place, never on the main one
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub shared_roots: Vec<String>,
 	/// WSync extension (Design §4.3): creator context for Open Cloud commands
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub group_id: Option<u64>,
@@ -223,6 +230,33 @@ impl Project {
 	/// file explicitly opts into `"scope": "full"`
 	pub fn scope(&self) -> Scope {
 		Scope::parse(self.scope.as_deref())
+	}
+
+	/// Whether this is the project file of an additional place of a game
+	pub fn is_additional_place(&self) -> bool {
+		!self.shared_roots.is_empty()
+	}
+
+	/// Where this project keeps its sync base, backlog and backups. Every
+	/// additional place has its own: they run beside each other in one
+	/// workspace, and what one place last agreed on says nothing about another
+	pub fn state_dir(&self) -> PathBuf {
+		let root = self.workspace_dir.join(BACKUPS_DIR);
+
+		if !self.is_additional_place() {
+			return root;
+		}
+
+		let file = self.path.get_name();
+
+		root.join(PLACES_DIR)
+			.join(file.strip_suffix(".project.json").unwrap_or(file))
+	}
+
+	/// Whether a connect from `place_id` may sync with this project. A project
+	/// that names its places only ever syncs with those
+	pub fn accepts_place(&self, place_id: u64) -> bool {
+		place_id == 0 || self.place_ids.is_empty() || self.place_ids.contains(&place_id)
 	}
 
 	pub fn is_ts(&self) -> bool {

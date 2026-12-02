@@ -32,7 +32,7 @@ Policy.PORT_MAX = 7990
 
 -- Match ranks, higher wins; the scan may stop early at MATCH_EXACT.
 Policy.MATCH_NONE = 0
-Policy.MATCH_WEAK = 1 -- claimless daemon for an unpublished place, or a placeIds claim that excludes this place
+Policy.MATCH_WEAK = 1 -- claimless daemon for an unpublished place
 Policy.MATCH_GAME = 2 -- gameId matches, no placeIds claim
 Policy.MATCH_EXACT = 3 -- gameId and placeId both match
 
@@ -103,8 +103,10 @@ end
 
 --- Rank a daemon's `/hello` claim against the open place (strict GameId):
 --- for a published place only daemons claiming our GameId qualify — a
---- claimless daemon never matches — with `placeIds` refining among them; an
---- unpublished place takes the first claimless daemon.
+--- claimless daemon never matches — and a daemon that names its places only
+--- matches those: it serves another place of this game, whose scripts must not
+--- land here or ours there. An unpublished place takes the first claimless
+--- daemon.
 function Policy.rankHello(hello: HelloClaim, place: PlaceIdentity): number
 	if place.gameId ~= 0 then
 		if hello.gameId ~= place.gameId then
@@ -114,7 +116,7 @@ function Policy.rankHello(hello: HelloClaim, place: PlaceIdentity): number
 		local placeIds = hello.placeIds
 
 		if placeIds and #placeIds > 0 then
-			return if table.find(placeIds, place.placeId) then Policy.MATCH_EXACT else Policy.MATCH_WEAK
+			return if table.find(placeIds, place.placeId) then Policy.MATCH_EXACT else Policy.MATCH_NONE
 		end
 
 		return Policy.MATCH_GAME

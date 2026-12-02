@@ -1,0 +1,39 @@
+{
+  "name": "place",
+  "title": "wsync place",
+  "category": "Project setup",
+  "description": "Lists and adds the places of a multi-place game that share one code folder, and shows which places have not received the latest code yet.",
+  "subcommands": [
+    "list",
+    "add"
+  ],
+  "subcommandMetadata": {
+    "list": {
+      "safety": "read-only",
+      "requires": [
+        "project"
+      ]
+    },
+    "add": {
+      "safety": "mutates-disk",
+      "requires": [
+        "project"
+      ]
+    }
+  },
+  "usage": "wsync place [list|add <place-id> --name <name> [--own <root,...>]] [--project <path>] [--raw]",
+  "examples": [
+    "wsync place --project .",
+    "wsync place list --project . --raw",
+    "wsync place add 124526417915223 --name game --project .",
+    "wsync place add 124526417915223 --name game --own Workspace,Lighting,ServerStorage --project ."
+  ],
+  "notes": [
+    "Each place is one project file in the same folder: `default.project.json` for the main place, `<name>.project.json` for every other one, each served by its own daemon (`wsync daemon start --project <name>.project.json`, or the desktop app when the plugin asks for the place). Live commands address a place by its project file.",
+    "Every root is shared by default except `Workspace` and `Lighting`, which the place keeps in `places/<name>/`. `--own` replaces that pair. Only the folders and scripts of a root sync; models and other instances stay in each place's Studio file.",
+    "Shared roots are the same files for every place. An edit on disk reaches every open place at once and a closed one when it next connects; an edit made in one place's Studio reaches the others through disk. A deletion travels the same way, but a deleted folder that holds models or other Studio-only content keeps that content in each place. Receiving code does not save or publish the Roblox place: do that in Studio.",
+    "On its first connect a new place takes the shared roots from disk and writes nothing to them. Scripts it had its own version of are first saved, pinned, in that place's backlog (`wsync backlog list --project <name>.project.json`, reason `place-joined`); scripts only it has stay in its Studio and become shared on its next connect. Delete them or give them `AvoidSync = true` before that if they should not be.",
+    "`list` compares the files on disk with what each place last agreed to, so `behind` names what a place will receive when it connects. `--raw` reports it as `outdated` (null when the place never connected).",
+    "A code-scope daemon only syncs with the places its project lists in `placeIds`; any other place of the game is refused before anything is applied."
+  ]
+}

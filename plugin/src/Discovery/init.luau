@@ -255,12 +255,12 @@ function Discovery.createProject(broker: BrokerMatch)
 			return reject("could not shape the project request from this place's metadata")
 		end
 
-		local responseOk, response = pcall(function()
-			return Http.postJson(`http://{broker.host}:{broker.port}/projects/init`, body):expect()
-		end)
+		local responseOk, response = Http.postJson(`http://{broker.host}:{broker.port}/projects/init`, body):await()
 
 		if not responseOk then
-			return reject("the WSync app stopped answering — is it still running?")
+			local refusal = if type(response) == "table" then (response :: any).refusal else nil
+
+			return reject(refusal or "the WSync app stopped answering — is it still running?")
 		end
 
 		local decodedOk, decoded = pcall(function()

@@ -294,6 +294,12 @@ function Divergence:upload(changes: Types.Changes)
 				end
 			else
 				Log.debug("Compare chunk request failed:", response)
+
+				-- A refusal carries its reason; without one the verdict could
+				-- only say that no receipt came back
+				if type(response) == "table" and response.refusal then
+					receipt = { ok = false, error = response.refusal }
+				end
 			end
 
 			local verdict = Protocol.applyReceipt(upload, receipt)

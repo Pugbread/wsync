@@ -357,6 +357,25 @@ end
 -- Internal functions
 
 function Core:__verifyProject(project: Types.Project, initial: boolean?): Promise.Promise
+	-- Code scope never prompts, so a place the project does not list is
+	-- refused outright (a manual Host:Port connect skips discovery's matching)
+	if
+		SyncScope.isCode()
+		and game.PlaceId ~= 0
+		and #project.placeIds > 0
+		and not table.find(project.placeIds, game.PlaceId)
+	then
+		-- Not `Error.PlaceIds`: that one is a declined prompt and exits quietly
+		local reason = Error.new(Error.PlaceIds, game.PlaceId, project.placeIds).message
+
+		return Promise.reject(
+			Error.new(
+				Error.ServerShutdown,
+				`{reason}. If this is another place of the same game, run "wsync place add {game.PlaceId}" in its project folder`
+			)
+		)
+	end
+
 	if not self:__shouldPrompt(initial) then
 		return Promise.resolve()
 	end

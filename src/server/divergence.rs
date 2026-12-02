@@ -33,9 +33,9 @@ use uuid::Uuid;
 
 use crate::{
 	constants::{
-		BACKUPS_DIR, CHOICE_DETAILS_BYTE_BUDGET, CHOICE_DETAILS_DEFAULT_LIMIT, CHOICE_DETAILS_MAX_LIMIT,
-		COMPARE_BODY_MAX_BYTES, COMPARE_CHUNK_MAX_ENTRIES, CONFLICT_SOURCE_CAP, REQUEST_DEFAULT_TIMEOUT_MS,
-		SELECTION_BODY_MAX_BYTES, SELECTION_CHUNK_MAX_IDS,
+		CHOICE_DETAILS_BYTE_BUDGET, CHOICE_DETAILS_DEFAULT_LIMIT, CHOICE_DETAILS_MAX_LIMIT, COMPARE_BODY_MAX_BYTES,
+		COMPARE_CHUNK_MAX_ENTRIES, CONFLICT_SOURCE_CAP, REQUEST_DEFAULT_TIMEOUT_MS, SELECTION_BODY_MAX_BYTES,
+		SELECTION_CHUNK_MAX_IDS,
 	},
 	core::{
 		changes::Changes,
@@ -332,6 +332,10 @@ pub async fn compare(State(state): State<AppState>, body: Bytes) -> Response {
 
 	let scope = state.core.project().scope();
 
+	if let Some(refusal) = refuse_foreign_place(&state, request.place, scope) {
+		return refusal;
+	}
+
 	let mut entries = Vec::with_capacity(request.entries.len());
 
 	for (index, entry) in request.entries.iter().enumerate() {
@@ -376,6 +380,32 @@ pub async fn compare(State(state): State<AppState>, body: Bytes) -> Response {
 			place,
 		} => connect_commit(&state, items, accepted, next, place).await,
 	}
+}
+
+/// A code-scope connect from a place the project does not list applies
+/// nothing: its scripts would replace another place's. Full scope keeps the
+/// plugin's own mismatch prompt, so a confirmed connect is not second-guessed
+fn refuse_foreign_place(state: &AppState, place: Option<Place>, scope: Scope) -> Option<Response> {
+	let place = place?;
+	let project = state.core.project();
+
+	if scope != Scope::Code || project.accepts_place(place.place_id) {
+		return None;
+	}
+
+	warn!(
+		"Refused a connect from place {}: {} only syncs with {:?}",
+		place.place_id, project.name, project.place_ids
+	);
+
+	Some(error(
+		StatusCode::FORBIDDEN,
+		&format!(
+			"Place {} is not part of this project, so nothing was synced. If it is another place of the same game, \
+			 run `wsync place add {}` in the project folder to give it its own project file.",
+			place.place_id, place.place_id
+		),
+	))
 }
 
 /// Runs the chunk-receipt state machine under the divergence lock and, on the
@@ -467,7 +497,7 @@ fn ingest_chunk(state: &AppState, request: &CompareRequest, entries: Vec<Entry>,
 		drop(inner);
 
 		seed_all_baselines(&state.core);
-		commit_sync_base(state, &HashSet::new(), BTreeSet::new(), false);
+		commit_sync_base(state, &HashSet::new(), BTreeSet::new(), Vec::new(), false);
 
 		info!("Divergence comparison committed clean: sides are in sync");
 
@@ -518,7 +548,11 @@ async fn connect_commit(
 	place: Option<Place>,
 ) -> Response {
 	let transfer_id = Uuid::new_v4().to_string();
-	let workspace_dir = state.core.project().workspace_dir.clone();
+	let (workspace_dir, state_dir) = {
+		let project = state.core.project();
+
+		(project.workspace_dir.clone(), project.state_dir())
+	};
 	let base = state.sync_base.view(place);
 	let winners = decide(&state.core, &items, base.as_ref());
 
@@ -527,6 +561,24 @@ async fn connect_commit(
 		return refuse_in_safe_mode(state, &items, &winners, base.is_some(), safe_mode, accepted, next);
 	}
 
+	// This place is about to take the shared code for the first time: its own
+	// versions exist nowhere else, so they are saved before anything moves
+	let saved = if base.is_none() {
+		match save_replaced_scripts(state, &items, &state_dir.join("joining").join(&transfer_id)).await {
+			Ok(saved) => saved,
+			Err(reason) => {
+				warn!("Connect {transfer_id}: could not save this place's own scripts, nothing was applied: {reason}");
+
+				return error(
+					StatusCode::BAD_GATEWAY,
+					&format!("This place's own scripts could not be saved first, so nothing was synced: {reason}"),
+				);
+			}
+		}
+	} else {
+		0
+	};
+
 	let guard_generation = state.crash_guard.begin();
 
 	// Roots that need Studio's content on disk: something Studio wins that
@@ -534,14 +586,13 @@ async fn connect_commit(
 	let staged_roots: BTreeSet<String> = items
 		.iter()
 		.zip(&winners)
-		.filter(|(item, winner)| **winner != Winner::Disk && item.state != "only-on-disk")
+		.filter(|(item, winner)| {
+			matches!(winner, Winner::Studio | Winner::StudioKeepDisk) && item.state != "only-on-disk"
+		})
 		.filter_map(|(item, _)| item.root().map(str::to_owned))
 		.collect();
 
-	let staging = workspace_dir
-		.join(BACKUPS_DIR)
-		.join("backlog-staging")
-		.join(&transfer_id);
+	let staging = state_dir.join("backlog-staging").join(&transfer_id);
 
 	let mut options = bulk::StudioFirstOptions {
 		workspace_dir: workspace_dir.clone(),
@@ -589,6 +640,23 @@ async fn connect_commit(
 	}
 
 	let count = |wanted: Winner| winners.iter().filter(|winner| **winner == wanted).count();
+
+	let left_in_studio: Vec<&str> = items
+		.iter()
+		.zip(&winners)
+		.filter(|(_, winner)| **winner == Winner::LeaveInStudio)
+		.map(|(item, _)| item.instance_path.as_str())
+		.collect();
+
+	if saved > 0 || !left_in_studio.is_empty() {
+		info!(
+			"Connect {transfer_id}: first connect of this place — it takes the shared code from disk. \
+			 {saved} script(s) it had its own version of are pinned in its backlog; {} exist only here and were \
+			 left alone (they are shared from the next connect on): {}",
+			left_in_studio.len(),
+			left_in_studio.join(", ")
+		);
+	}
 
 	info!(
 		"Connect {transfer_id}: {} difference(s) — {} to Studio, {} to disk, {} kept in the backlog ({}), {} staged root(s)",
@@ -745,7 +813,17 @@ async fn connect_commit(
 		.map(|item| item.instance_path.clone())
 		.collect();
 
-	commit_sync_base(state, &hold, held_paths, !to_studio.is_empty());
+	// What Studio held where the disk won: if it is closed without saving, it
+	// comes back with exactly that
+	let outdated: Vec<sync_base::Outdated> = to_studio
+		.iter()
+		.filter_map(|item| match item.state {
+			"only-on-disk" => Some((item.instance_path.clone(), None)),
+			_ => Some((item.instance_path.clone(), Some(item.studio.key.clone()?))),
+		})
+		.collect();
+
+	commit_sync_base(state, &hold, held_paths, outdated, !to_studio.is_empty());
 	state.crash_guard.settle(guard_generation);
 
 	if backlogged > 0 {
@@ -768,6 +846,8 @@ async fn connect_commit(
 		"backups": backups,
 		"backlogged": backlogged,
 		"toStudio": pushed,
+		"savedFromStudio": saved,
+		"leftInStudio": left_in_studio.len(),
 		"toDisk": count(Winner::Studio) + count(Winner::StudioKeepDisk),
 		"threeWay": base.is_some(),
 		// A root swap re-reads what Studio wrote, and anything new to disk
@@ -803,6 +883,7 @@ fn refuse_in_safe_mode(
 					Winner::Disk => "disk-to-studio",
 					Winner::Studio => "studio-to-disk",
 					Winner::StudioKeepDisk => "studio-to-disk, disk copy to the backlog",
+					Winner::LeaveInStudio => "nothing, it stays in Studio only",
 				},
 			})
 		})
@@ -849,6 +930,7 @@ fn refuse_in_safe_mode(
 
 /// Decides every item against the base
 fn decide(core: &Core, items: &[Item], base: Option<&BaseView>) -> Vec<Winner> {
+	let shared_roots = core.project().shared_roots.clone();
 	let tree = core.tree();
 	let tree_ambiguous = sync_base::ambiguous_paths(&tree);
 
@@ -861,6 +943,10 @@ fn decide(core: &Core, items: &[Item], base: Option<&BaseView>) -> Vec<Winner> {
 	items
 		.iter()
 		.map(|item| {
+			if base.is_none() && is_shared(&shared_roots, item) {
+				return three_way::classify_first_shared(item.three_way_state());
+			}
+
 			let disk = if item.state == "missing-on-disk" {
 				None
 			} else {
@@ -883,10 +969,96 @@ fn decide(core: &Core, items: &[Item], base: Option<&BaseView>) -> Vec<Winner> {
 		.collect()
 }
 
+fn is_shared(shared_roots: &[String], item: &Item) -> bool {
+	item.root()
+		.is_some_and(|root| shared_roots.iter().any(|shared| shared == root))
+}
+
+/// Pins this place's own version of every shared script that is about to be
+/// replaced by the disk's. Returns how many were saved
+async fn save_replaced_scripts(state: &AppState, items: &[Item], staging: &Path) -> Result<usize, String> {
+	let shared_roots = state.core.project().shared_roots.clone();
+
+	let replaced: Vec<&Item> = {
+		let tree = state.core.tree();
+
+		items
+			.iter()
+			.filter(|item| item.state == "differs" && util::is_script(&item.class) && is_shared(&shared_roots, item))
+			// A property-only difference: the script itself is the shared one
+			.filter(|item| {
+				let disk = tree
+					.get_instance(item.instance)
+					.map(|instance| Key::of(&instance.class, &instance.properties));
+
+				disk.is_none() || disk != item.studio.key
+			})
+			.collect()
+	};
+
+	if replaced.is_empty() {
+		return Ok(0);
+	}
+
+	let roots: BTreeSet<&str> = replaced.iter().filter_map(|item| item.root()).collect();
+	let mut sources = HashMap::new();
+
+	for root in roots {
+		let wanted: HashSet<String> = replaced
+			.iter()
+			.filter(|item| item.root() == Some(root))
+			.map(|item| util::format_ref(item.instance))
+			.collect();
+
+		sources.extend(bulk::pull_sources(state, root, &wanted).await?);
+	}
+
+	// Everything is in memory before the first entry is written, so a failed
+	// pull leaves no half-saved set behind
+	let mut saved = 0;
+
+	for item in replaced {
+		let reference = util::format_ref(item.instance);
+		let source = sources
+			.get(&reference)
+			.ok_or_else(|| format!("Studio did not return {}", item.instance_path))?;
+
+		let path = item
+			.path
+			.clone()
+			.filter(|path| backlog::safe_rel_path(path))
+			.ok_or_else(|| format!("{} has no file in the project", item.instance_path))?;
+
+		let file = staging.join(&reference);
+
+		fs::create_dir_all(staging)
+			.and_then(|_| fs::write(&file, source))
+			.map_err(|err| format!("{}: {err}", item.instance_path))?;
+
+		let entry = state
+			.backlog
+			.capture(&path, &file, backlog::Reason::PlaceJoined)
+			.ok_or_else(|| format!("{} could not be written to the backlog", item.instance_path))?;
+
+		state.backlog.set_pinned(&entry.id, true);
+		saved += 1;
+	}
+
+	fs::remove_dir_all(staging).ok();
+
+	Ok(saved)
+}
+
 /// Records the tree as the agreed state. `hold`/`held_paths` keep their
 /// previous base (changes still in flight); `settle` makes the writer take a
 /// fresh snapshot on its next tick so those catch up once delivered
-fn commit_sync_base(state: &AppState, hold: &HashSet<Ref>, held_paths: BTreeSet<String>, settle: bool) {
+fn commit_sync_base(
+	state: &AppState,
+	hold: &HashSet<Ref>,
+	held_paths: BTreeSet<String>,
+	outdated: Vec<sync_base::Outdated>,
+	settle: bool,
+) {
 	let (mut snapshot, generation) = {
 		let tree = state.core.tree();
 
@@ -895,7 +1067,7 @@ fn commit_sync_base(state: &AppState, hold: &HashSet<Ref>, held_paths: BTreeSet<
 
 	snapshot.held.extend(held_paths);
 
-	state.sync_base.commit(snapshot, generation, settle);
+	state.sync_base.commit(snapshot, outdated, generation, settle);
 }
 
 /// A workspace path behind a frozen item, if it is safe to touch

@@ -705,6 +705,16 @@ fn conventions(doc: &mut Doc, input: &DocsInput) {
 		 \x20 `.wsync-workflows/` are never synced.",
 	));
 
+	if registry.is_shipped("place") {
+		rules.push(String::from(
+			"- A game with several places has one `<name>.project.json` per additional place \
+			 beside this project file. Their shared roots are the same files, so an edit, a \
+			 rename or a deletion here changes every place; branch on `game.PlaceId` for \
+			 place-specific behavior. `wsync place` lists the places and what each has not \
+			 received yet, and `--project <name>.project.json` addresses one of them.",
+		));
+	}
+
 	doc.block(format!("Additional rules in force here:\n\n{}", rules.join("\n")));
 
 	doc.block(name_safety_note(project));

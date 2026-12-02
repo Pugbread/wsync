@@ -45,7 +45,8 @@
 //! * **`gameId` dedupe** — a *different* click for a place that already has a
 //!   project answers `status: "existing"` for that project rather than minting
 //!   a sibling. This is the rule that survives an app restart, since the ledger
-//!   behind the first one is per-run memory and the registry is on disk.
+//!   behind the first one is per-run memory and the registry is on disk. Within
+//!   the game, the project file that lists the *place* is the one served.
 //!
 //! Either way the project is (re-)served afterwards, because the plugin's next
 //! move is to re-scan `7978–7990` for a daemon claiming its GameId.
@@ -594,6 +595,13 @@ impl Broker {
         // 2. A different click for a place WSync already has a project for.
         //    This is the rule that outlives a restart.
         if let Some(outcome) = existing_project(&document, request.game_id) {
+            let outcome = match place_project(&outcome.project_path, request)? {
+                PlaceProject::Main => outcome,
+                PlaceProject::Additional(file, facts) => {
+                    self.adopt_place(request, &document, outcome, &file, &facts)
+                        .await?
+                }
+            };
             self.remember(&request.request_id, root, &outcome).await;
             self.events.serve(&outcome.project_id, &outcome.project_path);
             return Ok(outcome);
@@ -662,6 +670,56 @@ impl Broker {
         self.events.serve(&project_id, &project_path);
 
         Ok(outcome)
+    }
+
+    /// Serve an additional place of a registered game through its own project
+    /// file. The app keeps a card per daemon, so the first time this merges a
+    /// registry record pointing at the file itself.
+    async fn adopt_place(
+        &self,
+        request: &InitRequest,
+        document: &Map<String, Value>,
+        main: InitOutcome,
+        file: &Path,
+        facts: &ProjectFacts,
+    ) -> Result<InitOutcome, InitError> {
+        let project_path = file.to_string_lossy().into_owned();
+        let registered = document
+            .get("projects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|project| project.get("path").and_then(Value::as_str) == Some(&project_path))
+            .and_then(|project| project.get("id").and_then(Value::as_str));
+
+        if let Some(id) = registered {
+            return Ok(InitOutcome {
+                project_id: id.to_string(),
+                project_path,
+                ..main
+            });
+        }
+
+        let project_id = new_project_id();
+        let record = registry_record(&project_id, facts, &project_path);
+        self.merge_project(&record)
+            .await
+            .map_err(|error| InitError::new(500, error.message))?;
+
+        self.events.project_init(&ProjectInitEvent {
+            request_id: request.request_id.clone(),
+            slug: main.slug.clone(),
+            project_id: project_id.clone(),
+            status: "existing",
+            game_id: request.game_id,
+            project: record,
+        });
+
+        Ok(InitOutcome {
+            project_id,
+            project_path,
+            ..main
+        })
     }
 
     // ------------------------------------------------------------ registry --
@@ -1259,6 +1317,92 @@ fn existing_project(document: &Map<String, Value>, game_id: u64) -> Option<InitO
         });
     }
     None
+}
+
+/// Which project file of a registered game serves the requesting place.
+enum PlaceProject {
+    /// `default.project.json`, through the folder's own registry record.
+    Main,
+    /// Another place's file (Design 4.5), by path.
+    Additional(PathBuf, ProjectFacts),
+}
+
+/// Find the project file that names the requesting place.
+///
+/// Serving the main project for any place of the game would only get the
+/// plugin refused: a daemon syncs with the places its project lists. A place no
+/// file lists is an answer, not an adoption — sharing a game's code with it is
+/// the user's decision, and `wsync place add` is where they make it.
+fn place_project(directory: &str, request: &InitRequest) -> Result<PlaceProject, InitError> {
+    let Some(place_id) = request.place_id.filter(|id| *id != 0) else {
+        return Ok(PlaceProject::Main);
+    };
+
+    let read = |path: &Path| -> Option<Value> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    };
+    let places = |project: &Value| -> Vec<u64> {
+        project
+            .get("placeIds")
+            .or_else(|| project.get("servePlaceIds"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+
+    let directory = Path::new(directory);
+    let main = directory.join("default.project.json");
+
+    // An unreadable main project, or one that names no places, keeps the old
+    // answer: the daemon has the better error, or accepts every place.
+    match read(&main).map(|project| places(&project)) {
+        Some(listed) if !listed.is_empty() && !listed.contains(&place_id) => {}
+        _ => return Ok(PlaceProject::Main),
+    }
+
+    let mut files: Vec<PathBuf> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| *path != main && path.to_string_lossy().ends_with(".project.json"))
+        .collect();
+    files.sort();
+
+    for file in files {
+        let Some(project) = read(&file) else { continue };
+        let listed = places(&project);
+
+        if listed.contains(&place_id)
+            && project.get("gameId").and_then(Value::as_u64) == Some(request.game_id)
+        {
+            let facts = ProjectFacts {
+                name: project
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("place")
+                    .to_string(),
+                game_id: request.game_id,
+                place_ids: listed,
+                group_id: project.get("groupId").and_then(Value::as_u64),
+            };
+            return Ok(PlaceProject::Additional(file, facts));
+        }
+    }
+
+    Err(InitError::new(
+        409,
+        format!(
+            "This place is not set up in {} yet. To share that game's code with it, run: \
+             wsync place add {place_id} --name <name> --project \"{}\"",
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            directory.display()
+        ),
+    ))
 }
 
 /// Design 8.3's project record, plus the `initializedFromStudio` marker.
@@ -2002,6 +2146,59 @@ mod tests {
         assert_eq!(harness.events.inits().len(), 1);
         // It is still served, which is the whole point of answering at all.
         assert_eq!(harness.events.serves().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn another_place_of_a_game_is_served_by_its_own_project_file() {
+        let harness = Harness::new();
+        let port = harness.start().await;
+
+        // The main place: gameId 99, placeId 100
+        post(port, init_body("11111111", 99, "Same Game")).await;
+        let directory = harness.root.join("same-game");
+
+        let arena = |request_id: &str| {
+            let mut body = init_body(request_id, 99, "Arena");
+            body["placeId"] = json!(777);
+            body
+        };
+
+        // Nobody set it up: told how, and nothing is served
+        let refused = post(port, arena("22222222")).await;
+        assert_eq!(refused.status, 409);
+        assert!(refused.json().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("wsync place add 777"));
+        assert_eq!(harness.events.serves().len(), 1);
+
+        let file = directory.join("arena.project.json");
+        fs::write(
+            &file,
+            json!({"name": "Same Game - arena", "gameId": 99, "placeIds": [777], "tree": {}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let served = post(port, arena("33333333")).await;
+        assert_eq!(served.json().unwrap()["status"], "existing");
+
+        let (arena_id, path) = harness.events.serves().last().unwrap().clone();
+        assert_eq!(path, file.to_string_lossy());
+        assert_eq!(harness.projects().len(), 2);
+        assert_eq!(harness.projects()[1]["path"], json!(path));
+
+        // Again: the same record, not another card
+        post(port, arena("44444444")).await;
+        assert_eq!(harness.events.serves().last().unwrap().0, arena_id);
+        assert_eq!(harness.projects().len(), 2);
+
+        // And the main place still gets the main project
+        post(port, init_body("55555555", 99, "Same Game")).await;
+        assert_eq!(
+            harness.events.serves().last().unwrap().1,
+            directory.to_string_lossy()
+        );
     }
 
     #[tokio::test]
