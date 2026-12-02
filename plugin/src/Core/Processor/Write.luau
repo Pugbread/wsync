@@ -123,8 +123,9 @@ end
 local WriteProcessor = {}
 WriteProcessor.__index = WriteProcessor
 
-function WriteProcessor.new(tree, transport, read)
+function WriteProcessor.new(tree, transport, read, sources)
 	return setmetatable({
+		sources = sources,
 		tree = tree,
 		-- The transport interface (Transport/init.luau) — used for on-demand
 		-- subtree fetches when `LiveHydrate` resolves missing parents
@@ -322,7 +323,7 @@ function WriteProcessor:applyAddition(
 			continue
 		end
 
-		local writeSuccess, reason = Dom.writeProperty(instance, property, decodedValue)
+		local writeSuccess, reason = self:writeProperty(instance, property, decodedValue)
 
 		if not writeSuccess then
 			local err = Error.new(Error.WriteFailed, property, instance, reason.kind)
@@ -447,7 +448,7 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 			local readSuccess, instanceValue = Dom.readProperty(instance, property)
 
 			if readSuccess then
-				local writeSuccess, reason = Dom.writeProperty(newInstance, property, instanceValue)
+				local writeSuccess, reason = self:writeProperty(newInstance, property, instanceValue)
 
 				if not writeSuccess then
 					local err = Error.new(Error.WriteFailed, property, newInstance, reason.kind)
@@ -478,7 +479,7 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 					continue
 				end
 
-				local writeSuccess, reason = Dom.writeProperty(instance, property, decodedValue)
+				local writeSuccess, reason = self:writeProperty(instance, property, decodedValue)
 
 				if not writeSuccess then
 					local err = Error.new(Error.WriteFailed, property, instance, reason.kind)
@@ -499,7 +500,7 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 						continue
 					end
 
-					local writeSuccess, reason = Dom.writeProperty(instance, property, snapshotValue)
+					local writeSuccess, reason = self:writeProperty(instance, property, snapshotValue)
 
 					if not writeSuccess then
 						local err = Error.new(Error.WriteFailed, property, instance, reason.kind)
@@ -507,7 +508,7 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 					end
 				else
 					local _, defaultValue = Dom.EncodedValue.decode(default)
-					local writeSuccess, reason = Dom.writeProperty(instance, property, defaultValue)
+					local writeSuccess, reason = self:writeProperty(instance, property, defaultValue)
 
 					if not writeSuccess then
 						local err = Error.new(Error.WriteFailed, property, instance, reason.kind)
@@ -560,6 +561,16 @@ function WriteProcessor:swapInstance(id: Types.Ref, instance: Instance, replacem
 
 	replacement.Parent = parent
 	instance:Destroy()
+end
+
+--- Every property disk sends goes through here, so a script's text is on
+--- record before it is written (SourceWatch).
+function WriteProcessor:writeProperty(instance: Instance, property: string, value: any): (boolean, any)
+	if property == "Source" and self.sources then
+		self.sources:applying(instance, value)
+	end
+
+	return Dom.writeProperty(instance, property, value)
 end
 
 --- Whether a folder holds anything disk knows nothing about: models, values,

@@ -69,7 +69,7 @@ end
 local ReadProcessor = {}
 ReadProcessor.__index = ReadProcessor
 
-function ReadProcessor.new(tree)
+function ReadProcessor.new(tree, sources)
 	-- Instances kept out of sync by an exclusion marker (SyncScope: the
 	-- `AvoidSync` attribute or `--!ignoresync`), weakly keyed so a destroyed
 	-- instance never pins the set. Membership is what lets an instance
@@ -89,6 +89,7 @@ function ReadProcessor.new(tree)
 
 	return setmetatable({
 		tree = tree,
+		sources = sources,
 		excluded = excluded,
 		moving = moving,
 	}, ReadProcessor)
@@ -280,6 +281,7 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 		:withChildren(children)
 
 	self.tree:insertInstance(instance, id, snapshot.meta)
+	self:__pushed(instance)
 
 	if __parentId then
 		return snapshot
@@ -346,7 +348,18 @@ function ReadProcessor:onChange(instance: Instance, property: string?): Types.Up
 		return Snapshot.newUpdated(id):withName(instance.Name)
 	end
 
-	return Snapshot.newUpdated(id):withProperties(ReadProcessor.snapshotProperties(instance))
+	local snapshot = Snapshot.newUpdated(id):withProperties(ReadProcessor.snapshotProperties(instance))
+
+	self:__pushed(instance)
+
+	return snapshot
+end
+
+--- The instance's current state is on its way to disk (SourceWatch).
+function ReadProcessor:__pushed(instance: Instance)
+	if self.sources then
+		self.sources:pushed(instance)
+	end
 end
 
 --- The exclusion boundary (SyncScope), checked on every Source and Attributes
@@ -504,6 +517,10 @@ function ReadProcessor:onEvent(event: Types.WatcherEvent): Types.Changes
 			changes:add(snapshot)
 		end
 	elseif kind == "Change" then
+		if event.property == "Source" and self.sources and self.sources:isEcho(event.instance) then
+			return changes
+		end
+
 		local crossed = self:onExclusionChange(event.instance, event.property)
 
 		if crossed then

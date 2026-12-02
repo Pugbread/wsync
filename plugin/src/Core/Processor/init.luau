@@ -11,6 +11,7 @@ local equals = require(WSync.Helpers.equals)
 
 local Error = require(script.Parent.Error)
 local Changes = require(script.Parent.Changes)
+local SourceWatch = require(script.Parent.SourceWatch)
 
 local ReadProcessor = require(script.Read)
 local WriteProcessor = require(script.Write)
@@ -31,14 +32,17 @@ local Processor = {}
 Processor.__index = Processor
 
 function Processor.new(tree, transport)
-	local read = ReadProcessor.new(tree)
+	-- Both halves report to it: what was pushed, and what was applied
+	local sources = SourceWatch.new(tree)
+	local read = ReadProcessor.new(tree, sources)
 
 	local self = {
 		tree = tree,
+		sources = sources,
 		read = read,
 		-- The write processor announces a class swap's moves to the read
 		-- processor, so syncback does not push them back as deletions
-		write = WriteProcessor.new(tree, transport, read),
+		write = WriteProcessor.new(tree, transport, read, sources),
 	}
 
 	return setmetatable(self, Processor)

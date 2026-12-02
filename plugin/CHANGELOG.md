@@ -21,6 +21,16 @@ History prior to the fork lives in
   paste keep their ChangeHistory recordings, so a daemon-driven bulk pull
   and a paste are still one Studio undo each
 
+### Nothing drifts silently
+
+- Scripts are compared with what was last synced every two seconds. A Studio
+  edit whose change event never came (a teammate's, in Team Create) is synced
+  to disk, and a disk edit that did not land in Studio is applied again
+- Adding or deleting an instance in Studio within 0.1 s of an incoming sync was
+  dropped as that sync's echo; it is now read once the echo is over
+- The echo of a disk edit that lands late is recognized by its text, so quick
+  edits to one file no longer come back as conflicts with their own older state
+
 ### Opening a place connects it
 
 - With the WSync app running, opening a place that one of its projects lists

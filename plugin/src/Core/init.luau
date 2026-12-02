@@ -12,6 +12,8 @@ local Types = require(WSync.Types)
 local Watcher = require(WSync.Watcher)
 local Executor = require(WSync.Executor)
 local SemVer = require(WSync.SemVer)
+local Dom = require(WSync.Lib.Dom)
+local SourceWrites = require(WSync.Lib.Dom.SourceWrites)
 local SyncScope = require(WSync.SyncScope)
 local manifest = require(WSync.manifest)
 local equals = require(WSync.Helpers.equals)
@@ -34,6 +36,8 @@ local Review = require(script.Divergence.Review)
 
 local SYNCBACK_RATE = 0.5
 local SYNCBACK_DEBOUNCE = 0.1
+-- How often scripts are compared with what was last synced (a few ms each)
+local DRIFT_SCAN_RATE = 2
 -- The gentle divergence-decision poll (pinned: 2 s, bounded to the pending
 -- state) — the long-poll transport's resolution mechanism and the WebSocket
 -- transport's backstop when no `choice-made` event arrives
@@ -990,13 +994,84 @@ function Core:__fetchReview()
 	end)
 end
 
+--- Apply one Studio event to `changes`. One event is one unit of failure, like
+--- one sync message: an event that cannot be read is logged and skipped rather
+--- than ending the loop — and with it the session. Event → changes lives on the
+--- read processor (ReadProcessor.onEvent) so the mapping is exercised by the
+--- syncback scenarios outside Studio (scripts/check-plugin-syncback.mjs).
+function Core:__collectEvent(changes: Types.Changes, event: Types.WatcherEvent)
+	local ok, read = pcall(self.processor.read.onEvent, self.processor.read, event)
+
+	if ok then
+		changes:join(read, true)
+	else
+		Log.warn(`Failed to read a Studio {event.kind} event for syncback; it was not pushed:`, read)
+	end
+end
+
+--- Find the scripts whose text drifted without an event (SourceWatch) and put
+--- them right: a missed Studio edit is pushed, a disk edit that never landed is
+--- applied again.
+function Core:__collectDrift(changes: Types.Changes)
+	-- Texts on their way in would read as drift
+	if SourceWrites.pending() > 0 or History.isTransactionOpen() then
+		return
+	end
+
+	local drift = self.processor.sources:scan()
+
+	for _, instance in drift.edited do
+		Log.info(`{instance:GetFullName()} changed in Studio without a change event — syncing it to disk`)
+		self:__collectEvent(changes, { kind = "Change", instance = instance, property = "Source" })
+	end
+
+	for _, lost in drift.lost do
+		Log.warn(`{lost.instance:GetFullName()} did not take its text from disk — applying it again`)
+		Dom.writeProperty(lost.instance, "Source", lost.text)
+	end
+
+	for _, instance in drift.refused do
+		Log.warn(
+			`{instance:GetFullName()} still does not take its text from disk. Studio has an older version than the file: `
+				.. "save the file again, or reopen the place"
+		)
+	end
+end
+
 function Core:__startSyncbackLoop()
 	local aggregateChanges = Changes.new()
 
+	-- Events seen right after a sync are mostly its own echo, but a teammate's
+	-- edit looks the same and fires only once. Arrivals and departures are held
+	-- until the echo is over and then read: what the sync did is tracked by then
+	-- and reads as nothing. Changed scripts are left to the drift scan
+	local held: { Types.WatcherEvent } = {}
+
 	return Promise.new(function(resolve)
 		task.spawn(function()
+			local lastScan = os.clock()
+
 			while self.status == Core.Status.Connected do
 				task.wait(SYNCBACK_RATE)
+
+				if #held > 0 and os.clock() - self.lastSync > SYNCBACK_DEBOUNCE then
+					local events = held
+					held = {}
+
+					for _, event in events do
+						self:__collectEvent(aggregateChanges, event)
+					end
+				end
+
+				if os.clock() - lastScan >= DRIFT_SCAN_RATE then
+					lastScan = os.clock()
+
+					local ok, err = pcall(self.__collectDrift, self, aggregateChanges)
+
+					if not ok then
+						Log.warn("Failed to look for missed edits:", err)
+					end
+				end
 
 				if aggregateChanges:isEmpty() then
 					continue
@@ -1007,6 +1082,12 @@ function Core:__startSyncbackLoop()
 
 				self.transport:write(changes):catch(function(err)
 					Log.warn("Failed to write changes to the server:", err)
+
+					for _, list in { changes.additions, changes.updates } do
+						for _, snapshot in list do
+							self:__pushFailed(snapshot)
+						end
+					end
 				end)
 
 				self.__sync("SyncbackChanges", changes)
@@ -1016,29 +1097,37 @@ function Core:__startSyncbackLoop()
 		while self.status == Core.Status.Connected do
 			local event = self.watcher:listen() :: Types.WatcherEvent
 
-			if os.clock() - self.lastSync <= SYNCBACK_DEBOUNCE then
+			if #held > 0 or os.clock() - self.lastSync <= SYNCBACK_DEBOUNCE then
+				-- Order matters (a move is a departure, then an arrival), so
+				-- once one is held the ones after it wait behind it
+				if event.kind ~= "Change" or #held > 0 then
+					table.insert(held, event)
+				end
+
 				continue
 			end
 
 			Log.trace("Received event:", event.kind)
 
-			-- Event → changes lives on the read processor (ReadProcessor.onEvent)
-			-- so the mapping is exercised by the syncback scenarios outside
-			-- Studio (scripts/check-plugin-syncback.mjs). One event is one
-			-- unit of failure, like one sync message: an event that cannot be
-			-- read is logged and skipped rather than ending the loop — and
-			-- with it the session
-			local ok, changes = pcall(self.processor.read.onEvent, self.processor.read, event)
-
-			if ok then
-				aggregateChanges:join(changes, true)
-			else
-				Log.warn(`Failed to read a Studio {event.kind} event for syncback; it was not pushed:`, changes)
-			end
+			self:__collectEvent(aggregateChanges, event)
 		end
 
 		resolve()
 	end)
+end
+
+--- A push that never reached the daemon leaves its scripts different from disk;
+--- the next drift scan sends them again.
+function Core:__pushFailed(snapshot: any)
+	local instance = self.tree:getInstance(snapshot.id)
+
+	if instance then
+		self.processor.sources:pushFailed(instance)
+	end
+
+	for _, child in snapshot.children or {} do
+		self:__pushFailed(child)
+	end
 end
 
 function Core:__handleOpenInEditor(enabled: boolean)
