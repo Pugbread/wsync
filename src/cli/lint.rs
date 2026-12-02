@@ -126,12 +126,12 @@ pub struct Lint {
 
 	/// Show only diagnostics inside the --path scopes; out-of-scope
 	/// diagnostics are counted as suppressed and never fail the run
-	#[arg(long = "scope-only", requires = "paths", conflicts_with = "owned_only")]
+	#[arg(long = "scope-only", conflicts_with = "owned_only")]
 	scope_only: bool,
 
 	/// Like --scope-only, additionally suppressing diagnostics in vendor
 	/// folders inside the scopes
-	#[arg(long = "owned-only", requires = "paths")]
+	#[arg(long = "owned-only")]
 	owned_only: bool,
 
 	/// Print only the totals, not every diagnostic
@@ -140,7 +140,7 @@ pub struct Lint {
 
 	/// Print machine-readable JSON (structured diagnostics plus coverage
 	/// metadata)
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 
 	/// Skip the generated sourcemap (disables WSync DataModel coverage)
@@ -150,6 +150,10 @@ pub struct Lint {
 	/// Disable the default vendor ignores
 	#[arg(long = "no-vendor-ignores")]
 	no_vendor_ignores: bool,
+
+	/// Same as --path: files or directories to lint
+	#[arg(value_name = "FILE-OR-DIR", conflicts_with = "paths")]
+	targets: Vec<PathBuf>,
 
 	/// Extra arguments passed to luau-lsp analyze verbatim
 	#[arg(last = true, value_name = "LUAU-LSP ARGS")]
@@ -261,7 +265,13 @@ struct DataModelReport {
 }
 
 impl Lint {
-	pub fn main(self) -> Result<()> {
+	pub fn main(mut self) -> Result<()> {
+		self.paths.append(&mut self.targets);
+
+		if self.paths.is_empty() && (self.scope_only || self.owned_only) {
+			bail!("--scope-only and --owned-only need the files or directories to keep to");
+		}
+
 		let passthrough = scan_passthrough(&self.passthrough)?;
 
 		if (self.no_sourcemap || passthrough.replaces_sourcemap)

@@ -39,7 +39,7 @@ pub struct Watch {
 	compact: bool,
 
 	/// Print frames as NDJSON with no status banner
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

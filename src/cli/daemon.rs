@@ -99,7 +99,7 @@ struct Start {
 	place_id: Vec<u64>,
 
 	/// Print one machine-readable JSON line once the daemon is serving
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -115,7 +115,7 @@ struct Status {
 	data_dir: Option<PathBuf>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -136,7 +136,7 @@ struct Stop {
 	timeout: u64,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -154,7 +154,7 @@ struct Resume {
 	port: Option<u16>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -208,7 +208,7 @@ struct Restart {
 	timeout: u64,
 
 	/// Print one machine-readable JSON line once the daemon is serving
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

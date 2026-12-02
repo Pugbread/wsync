@@ -44,7 +44,7 @@ pub struct Snapshot {
 	output: Option<PathBuf>,
 
 	/// Print machine-readable JSON (the export summary, never the export)
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

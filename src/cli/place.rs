@@ -46,7 +46,7 @@ pub struct Place {
 	project: Option<PathBuf>,
 
 	/// Print the result as one JSON line
-	#[arg(long, global = true)]
+	#[arg(long, alias = "json", global = true)]
 	raw: bool,
 }
 

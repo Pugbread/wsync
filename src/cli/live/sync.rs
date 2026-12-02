@@ -91,6 +91,101 @@ fn count(value: &Value, pointer: &str) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// The check in front of a playtest
+// ---------------------------------------------------------------------------
+
+/// Deadline for edits in flight to reach Studio before a playtest starts
+const PLAYTEST_SETTLE_MS: u64 = 20_000;
+
+/// What would make a playtest run other code than the files on disk, or `None`
+/// when Studio holds exactly those. A daemon or plugin that cannot answer is
+/// not a hazard, only a warning: the test may still be what the user wants
+pub(crate) fn playtest_hazard(client: &Client) -> Result<Option<String>> {
+	let report = match post(
+		client,
+		"/verify",
+		&json!({ "timeoutMs": PLAYTEST_SETTLE_MS }),
+		Duration::from_millis(PLAYTEST_SETTLE_MS) + Duration::from_secs(60),
+	) {
+		Ok(report) => report,
+		Err(err) => {
+			wsync_warn!("Could not check that Studio matches disk: {err:#}");
+			return Ok(None);
+		}
+	};
+
+	if report.get("ok").and_then(Value::as_bool) != Some(true) {
+		wsync_warn!("Could not check that Studio matches disk: {}", error_line(&report));
+		return Ok(None);
+	}
+
+	let mut problems = Vec::new();
+
+	if report.pointer("/settle/ok").and_then(Value::as_bool) == Some(false) {
+		problems.push(format!(
+			"edits are still on their way to Studio ({})",
+			error_line(&report["settle"])
+		));
+	}
+
+	for (key, what) in [
+		("mismatch", "differs from disk in Studio"),
+		("missingInStudio", "is on disk but not in Studio"),
+		("staleDaemon", "changed on disk without WSync noticing"),
+	] {
+		for entry in entries(&report, &format!("/{key}")) {
+			problems.push(format!("{} {what}", field(entry, "path")));
+		}
+	}
+
+	// Two scripts under one name: which one runs is a coin toss
+	for group in entries(&report, "/duplicateSiblings/studio") {
+		let has_script = entries(group, "/classes")
+			.iter()
+			.filter_map(Value::as_str)
+			.any(crate::util::is_script);
+
+		if has_script {
+			problems.push(format!(
+				"Studio has {} copies of {}/{}",
+				count(group, "/count"),
+				field(group, "parent"),
+				field(group, "name")
+			));
+		}
+	}
+
+	if problems.is_empty() {
+		return Ok(None);
+	}
+
+	let more = problems.len().saturating_sub(HUMAN_LIST);
+	let mut listed = problems
+		.iter()
+		.take(HUMAN_LIST)
+		.map(|problem| format!("  {problem}"))
+		.collect::<Vec<_>>()
+		.join("\n");
+
+	if more > 0 {
+		listed.push_str(&format!("\n  … and {more} more"));
+	}
+
+	Ok(Some(format!(
+		"The playtest would not run the code on disk:\n{listed}\nSave the file again or reconnect the plugin, and \
+		 remove extra copies in Studio (`wsync verify` has the details). `--skip-sync-check` starts anyway"
+	)))
+}
+
+fn entries<'a>(value: &'a Value, pointer: &str) -> &'a [Value] {
+	value
+		.pointer(pointer)
+		.and_then(Value::as_array)
+		.map(Vec::as_slice)
+		.unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
 // wait-synced
 // ---------------------------------------------------------------------------
 
@@ -105,7 +200,7 @@ pub struct WaitSynced {
 	timeout: u64,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -208,7 +303,7 @@ pub struct Verify {
 	timeout: u64,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

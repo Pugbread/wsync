@@ -203,7 +203,7 @@ struct Common {
 	api_key_env: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

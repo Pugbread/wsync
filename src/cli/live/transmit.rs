@@ -82,7 +82,7 @@ pub struct Transmit {
 	timeout: Option<u64>,
 
 	/// Print machine-readable JSON (never pixel data)
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

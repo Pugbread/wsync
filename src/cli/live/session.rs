@@ -46,7 +46,7 @@ struct SelectGet {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -60,7 +60,7 @@ struct SelectSet {
 	paths: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -157,7 +157,7 @@ pub struct Open {
 	flagged: Vec<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -206,7 +206,7 @@ pub struct Logs {
 	tail: bool,
 
 	/// Print NDJSON, one log entry per line
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -319,7 +319,7 @@ pub struct Tail {
 	limit: Option<u32>,
 
 	/// Print NDJSON, one log entry per line
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

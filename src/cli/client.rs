@@ -210,6 +210,11 @@ pub struct Hello {
 	pub name: String,
 	#[serde(default)]
 	pub version: String,
+	/// The commit the daemon was built from; empty on builds that predate it
+	#[serde(default)]
+	pub commit: String,
+	#[serde(default)]
+	pub dirty: bool,
 	#[serde(default)]
 	pub protocol: u8,
 	#[serde(default)]

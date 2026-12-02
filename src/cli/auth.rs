@@ -80,7 +80,7 @@ struct AuthSet {
 	data_dir: Option<PathBuf>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -157,7 +157,7 @@ struct AuthStatus {
 	data_dir: Option<PathBuf>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -199,7 +199,7 @@ struct AuthClear {
 	data_dir: Option<PathBuf>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

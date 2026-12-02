@@ -42,11 +42,17 @@ fn stamp_build_identity(manifest_dir: &str) {
 	println!("cargo:rustc-env=WSYNC_BUILD_DIRTY={dirty}");
 
 	// Re-stamp when the checked-out commit moves; dirtiness inherently lags
-	// until the next rebuild, which is acceptable for a diagnostic surface
-	let git_head = PathBuf::from(manifest_dir).join(".git").join("HEAD");
+	// until the next rebuild, which is acceptable for a diagnostic surface.
+	// Asked of git rather than built from `.git/`: in a worktree that is a file,
+	// and `HEAD` itself does not change when the branch gets a commit
+	for name in ["HEAD", "logs/HEAD"] {
+		if let Some(path) = git_output(manifest_dir, &["rev-parse", "--git-path", name]) {
+			let path = PathBuf::from(manifest_dir).join(path);
 
-	if git_head.exists() {
-		println!("cargo:rerun-if-changed={}", git_head.display());
+			if path.exists() {
+				println!("cargo:rerun-if-changed={}", path.display());
+			}
+		}
 	}
 }
 

@@ -244,7 +244,7 @@ pub struct Context {
 	full_commands: bool,
 
 	/// Print the snapshot as one JSON line instead of pretty-printed
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

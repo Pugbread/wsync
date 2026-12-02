@@ -36,7 +36,7 @@ pub struct Backlog {
 	port: Option<u16>,
 
 	/// Print machine-readable JSON
-	#[arg(long, global = true)]
+	#[arg(long, alias = "json", global = true)]
 	raw: bool,
 }
 

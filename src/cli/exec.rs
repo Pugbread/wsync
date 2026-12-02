@@ -26,7 +26,7 @@ pub struct Exec {
 	project: Option<PathBuf>,
 
 	/// Print queue acknowledgement as JSON; execution is fire-and-forget
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 
 	/// Session identifier

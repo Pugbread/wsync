@@ -50,7 +50,10 @@ use std::{
 
 use crate::{
 	cli::client::{print_json, Client, Envelope, Target, Targeting},
-	cli::live::{capture, playtest},
+	cli::live::{
+		capture, playtest,
+		turn::{Refusal, Turn},
+	},
 	wsync_info, wsync_warn,
 };
 
@@ -83,7 +86,7 @@ pub struct Run {
 	keep_going: bool,
 
 	/// Print the outcome as one JSON line
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -2075,9 +2078,10 @@ fn execute_playtest(client: &Client, step: &WorkflowStep, workflow_dir: &Path) -
 		logs: logs.clone(),
 	};
 
-	let start = match client.request_with_timeout("playtest_run_start", spec.start_args(), 15_000) {
+	let start = match Turn::default().start(client, "playtest_run_start", &spec.start_args(), 15_000, true) {
 		Ok(envelope) => envelope,
-		Err(err) => return error_response("STEP_TRANSPORT", &format!("{err:#}")),
+		Err(Refusal::NotSynced(reason)) => return error_response("PLAYTEST_NOT_SYNCED", &reason),
+		Err(Refusal::Failed(err)) => return error_response("STEP_TRANSPORT", &format!("{err:#}")),
 	};
 
 	if !start.ok {

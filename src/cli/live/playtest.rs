@@ -50,7 +50,10 @@ use std::{
 
 use crate::{
 	cli::client::{human_value, kind_of, print_json, print_line, Client, Envelope, Targeting},
-	cli::live::capture,
+	cli::live::{
+		capture,
+		turn::{self, Refusal, Turn},
+	},
 	wsync_info, wsync_warn,
 };
 
@@ -284,6 +287,9 @@ struct PlaytestRun {
 	#[arg(long = "capture-dir", value_name = "DIR", default_value = "wsync-captures")]
 	capture_dir: PathBuf,
 
+	#[command(flatten)]
+	turn: Turn,
+
 	/// Skip the automatic stop and print the job id for later use
 	#[arg(long = "keep-open")]
 	keep_open: bool,
@@ -299,7 +305,7 @@ struct PlaytestRun {
 	quiet: u8,
 
 	/// Live NDJSON pass-through of the job records, one object per line
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -391,7 +397,32 @@ impl PlaytestRun {
 
 		// A start the plugin refuses is the boot-failure exit (5), not a
 		// generic CLI error: the caller asked for a run and gets a run outcome
-		let start = client.request_with_timeout("playtest_run_start", spec.start_args(), RUN_START_TIMEOUT_MS)?;
+		let quiet = self.raw || self.quiet > 0;
+		let start = match self.turn.start(
+			&client,
+			"playtest_run_start",
+			&spec.start_args(),
+			RUN_START_TIMEOUT_MS,
+			quiet,
+		) {
+			Ok(start) => start,
+			Err(Refusal::Failed(error)) => return Err(error),
+			Err(Refusal::NotSynced(reason)) => {
+				let record = json!({
+					"type": "result",
+					"ok": false,
+					"kind": "notSynced",
+					"exitCode": 5,
+					"error": reason,
+					"jobStatus": "notStarted",
+					"elapsed": started.elapsed().as_secs_f64(),
+				});
+
+				self.print_terminal(&record, &HashSet::new());
+
+				process::exit(5);
+			}
+		};
 
 		if !start.ok {
 			let record = boot_failure_record(&start, started.elapsed());
@@ -916,6 +947,19 @@ fn deadline_record(timeout: u64, job_status: String, elapsed: Duration, failures
 	record
 }
 
+/// The plugin runs an exec for a minute at most. Asking for more is asking for
+/// as long as possible, not a mistake worth failing over
+fn at_most_a_minute(value: &str) -> Result<u64, String> {
+	match value.parse::<u64>() {
+		Ok(0) | Err(_) => Err("expected a number of seconds, 1-60".into()),
+		Ok(seconds) if seconds > 60 => {
+			wsync_warn!("exec runs for 60 seconds at most; using --timeout 60");
+			Ok(60)
+		}
+		Ok(seconds) => Ok(seconds),
+	}
+}
+
 fn read_script(path: &PathBuf, flag: &str) -> Result<String> {
 	fs::read_to_string(path).with_context(|| format!("Failed to read the {flag} file {}", path.display()))
 }
@@ -1097,7 +1141,7 @@ struct Common {
 	job: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -1162,6 +1206,9 @@ struct PlaytestStart {
 	/// playtest, so only pass it when you mean to replace whatever is active.
 	#[arg(long)]
 	force: bool,
+
+	#[command(flatten)]
+	turn: Turn,
 }
 
 /// Studio's own refusal when its internal test state is wedged. The engine
@@ -1235,22 +1282,28 @@ impl PlaytestStart {
 			let _ = client.request_with_timeout("playtest_stop", json!({ "force": true }), RUN_START_TIMEOUT_MS);
 		}
 
-		let start_envelope = client.request_with_timeout(
-			"playtest_start",
-			json!({ "mode": self.mode.as_str(), "players": self.players }),
-			RUN_START_TIMEOUT_MS,
-		)?;
+		let start_envelope = self
+			.turn
+			.start(
+				&client,
+				"playtest_start",
+				&json!({ "mode": self.mode.as_str(), "players": self.players }),
+				RUN_START_TIMEOUT_MS,
+				self.common.raw,
+			)
+			.map_err(Refusal::into_error)?;
 		let start_meta = start_envelope.body.get("meta").cloned();
 		let started = start_envelope.into_value(self.common.raw).map_err(|error| {
 			if error.to_string().contains("already active") {
 				// Both readings are possible here and they want opposite
 				// actions, so name them rather than pushing --force at
 				// someone whose playtest is simply still running
-				error.context(
-					"stop the running playtest first (`wsync playtest stop`); \
-						 if nothing is actually running, that generation is wedged — \
-						 `wsync playtest stop --force` clears it without restarting Studio",
-				)
+				error.context(format!(
+					"a playtest is already running{}. Wait for it with `--queue <seconds>`, or stop it first \
+					 (`wsync playtest stop`); if nothing is actually running, that generation is wedged — \
+					 `wsync playtest stop --force` clears it without restarting Studio",
+					turn::describe_owner(&client)
+				))
 			} else {
 				error
 			}
@@ -1512,7 +1565,7 @@ struct PlaytestExec {
 	identity: Identity,
 
 	/// Seconds the execution may run
-	#[arg(long, value_name = "SECONDS", default_value = "15", value_parser = clap::value_parser!(u64).range(1..=60))]
+	#[arg(long, value_name = "SECONDS", default_value = "15", value_parser = at_most_a_minute)]
 	timeout: u64,
 }
 
@@ -1943,6 +1996,10 @@ impl PlaytestStop {
 		// still-booting PlayServer to connect, for the test to end, and then for
 		// Studio's DataModels to drain. Timing out mid-ladder would abandon the
 		// teardown halfway, which is exactly what wedges Studio's play control.
+		if self.common.job.is_none() && !self.force {
+			turn::check_stop(&Client::connect(&self.common.targeting)?)?;
+		}
+
 		let value = self
 			.common
 			.run_op("playtest_stop", json!({ "force": self.force }), Some(STOP_TIMEOUT_MS))?;

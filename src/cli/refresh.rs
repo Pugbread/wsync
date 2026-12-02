@@ -53,7 +53,7 @@ pub struct Refresh {
 	project: Option<PathBuf>,
 
 	/// Print the per-file outcomes as one JSON line
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

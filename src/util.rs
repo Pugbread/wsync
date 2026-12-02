@@ -173,6 +173,11 @@ pub fn serialize_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 	formatter.to_vec(value).desc("Failed to serialize JSON")
 }
 
+/// The first `max` characters of an opaque id, for display
+pub fn shorten(id: &str, max: usize) -> String {
+	id.chars().take(max).collect()
+}
+
 /// Returns local or bundled reflection database
 pub fn get_reflection_database() -> &'static ReflectionDatabase<'static> {
 	rbx_reflection_database::get_local()

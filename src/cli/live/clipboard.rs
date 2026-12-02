@@ -68,7 +68,7 @@ pub struct Copy {
 	timeout: Option<u64>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -203,7 +203,7 @@ pub struct Paste {
 	timeout: Option<u64>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

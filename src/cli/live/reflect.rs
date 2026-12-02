@@ -19,7 +19,7 @@ pub struct ClassInfo {
 	class: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -84,7 +84,7 @@ pub struct Enums {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -123,7 +123,7 @@ pub struct Enum {
 	name: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
