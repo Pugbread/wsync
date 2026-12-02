@@ -59,6 +59,8 @@ local cleanup = Fusion.cleanup
 local peek = Fusion.peek
 
 local RECONNECT_INTERVAL = 5
+-- How often a place that found neither a daemon nor the app looks again
+local WATCH_INTERVAL = 15
 
 local App = {}
 App.__index = App
@@ -359,6 +361,8 @@ function App:dispatch(event)
 		self:__runCreate(state)
 	elseif effect == "wait" then
 		self:__runWait(state)
+	elseif effect == "watch" then
+		self:__runWatch(state)
 	end
 end
 
@@ -453,7 +457,14 @@ function App:__runScan(state)
 				"Connect: discovery found no matching daemon (project broker present"
 					.. if known then ", knows this game)" else ")"
 			)
-			self:dispatch({ kind = "scan-none-broker", generation = generation, broker = broker, known = known })
+			self:dispatch({
+				kind = "scan-none-broker",
+				generation = generation,
+				broker = broker,
+				known = known,
+				-- With AutoConnect off, starting a daemon stays a click
+				listed = Config:get("AutoConnect") and Discovery.brokerListsPlace(broker.hello),
+			})
 		else
 			Log.stage("Connect: discovery found no matching daemon and no project broker")
 			self:dispatch({ kind = "scan-none-no-broker", generation = generation })
@@ -494,6 +505,38 @@ function App:__runCreate(state)
 			local message = if typeof(result) == "string" then result else nil
 
 			self:dispatch({ kind = "create-error", generation = generation, message = message })
+		end
+	end)
+end
+
+--- Studio was opened before the app (or a daemon) was: look again now and
+--- then, quietly, and start over once something answers.
+function App:__runWatch(state)
+	if not Config:get("AutoConnect") then
+		return
+	end
+
+	local generation = state.generation
+
+	local function continuing()
+		local flow = peek(self.flow)
+		return flow.generation == generation and flow.name == "no-broker"
+	end
+
+	task.spawn(function()
+		while true do
+			task.wait(WATCH_INTERVAL)
+
+			if not continuing() then
+				return
+			end
+
+			local found = Discovery.scan(continuing):expect() or Discovery.findBroker(continuing):expect()
+
+			if found and continuing() then
+				self:dispatch({ kind = "retry" })
+				return
+			end
 		end
 	end)
 end

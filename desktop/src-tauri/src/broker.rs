@@ -488,8 +488,10 @@ impl Broker {
 
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/hello") => {
-                let games = registered_game_ids(&self.read_registry().await);
-                HttpReply::json(200, hello_document(&games))
+                let registry = self.read_registry().await;
+                let games = registered_game_ids(&registry);
+                let places = registered_place_ids(&registry);
+                HttpReply::json(200, hello_document(&games, &places))
             }
             ("POST", "/projects/init") => self.init(request, root).await,
             ("POST", "/hello") => HttpReply::error(405, "/hello is a GET"),
@@ -883,13 +885,76 @@ fn no_root_detail() -> &'static str {
 /// plugin can phrase the no-daemon flow as "Serve Project" instead of a
 /// create offer — `/projects/init` for one of these adopts and serves the
 /// existing project (the existing-gameId rule) rather than creating anything.
-fn hello_document(games: &[u64]) -> Value {
+/// `places` names the places those projects list, which the plugin serves
+/// without waiting for a click.
+fn hello_document(games: &[u64], places: &[u64]) -> Value {
     json!({
         "broker": true,
         "projectInit": true,
         "version": env!("CARGO_PKG_VERSION"),
         "games": games,
+        "places": places,
     })
+}
+
+/// Every place a registered project folder lists, its additional places
+/// included. Read from the project files, not the registry: those are what the
+/// daemon will go by.
+fn registered_place_ids(document: &Map<String, Value>) -> Vec<u64> {
+    let mut places: Vec<u64> = Vec::new();
+    let projects = document.get("projects").and_then(Value::as_array);
+
+    for project in projects.into_iter().flatten() {
+        let game_id = project.get("gameId").and_then(Value::as_u64);
+        let directory = project
+            .get("path")
+            .and_then(Value::as_str)
+            .map(Path::new)
+            .filter(|path| path.is_dir());
+        let (Some(game_id), Some(directory)) = (game_id.filter(|id| *id != 0), directory) else {
+            continue;
+        };
+        for file in project_files(directory) {
+            let Some(project) = read_project(&file) else {
+                continue;
+            };
+            if project.get("gameId").and_then(Value::as_u64) == Some(game_id) {
+                places.extend(listed_places(&project));
+            }
+        }
+    }
+
+    places.sort_unstable();
+    places.dedup();
+    places
+}
+
+/// The `*.project.json` files directly inside a project folder, in name order.
+fn project_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.to_string_lossy().ends_with(".project.json"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn read_project(path: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// The places a project file says it belongs to.
+fn listed_places(project: &Value) -> Vec<u64> {
+    project
+        .get("placeIds")
+        .or_else(|| project.get("servePlaceIds"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect()
 }
 
 /// The GameIds the registry currently holds a usable project for, in registry
@@ -1338,41 +1403,21 @@ fn place_project(directory: &str, request: &InitRequest) -> Result<PlaceProject,
         return Ok(PlaceProject::Main);
     };
 
-    let read = |path: &Path| -> Option<Value> {
-        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
-    };
-    let places = |project: &Value| -> Vec<u64> {
-        project
-            .get("placeIds")
-            .or_else(|| project.get("servePlaceIds"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-            .collect()
-    };
-
     let directory = Path::new(directory);
     let main = directory.join("default.project.json");
 
     // An unreadable main project, or one that names no places, keeps the old
     // answer: the daemon has the better error, or accepts every place.
-    match read(&main).map(|project| places(&project)) {
+    match read_project(&main).map(|project| listed_places(&project)) {
         Some(listed) if !listed.is_empty() && !listed.contains(&place_id) => {}
         _ => return Ok(PlaceProject::Main),
     }
 
-    let mut files: Vec<PathBuf> = fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| *path != main && path.to_string_lossy().ends_with(".project.json"))
-        .collect();
-    files.sort();
-
-    for file in files {
-        let Some(project) = read(&file) else { continue };
-        let listed = places(&project);
+    for file in project_files(directory) {
+        let Some(project) = read_project(&file) else {
+            continue;
+        };
+        let listed = listed_places(&project);
 
         if listed.contains(&place_id)
             && project.get("gameId").and_then(Value::as_u64) == Some(request.game_id)
@@ -2179,6 +2224,12 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
+
+        // The plugin serves exactly these without a click
+        let hello = crate::loopback::get(port, "/hello", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(hello.json().unwrap()["places"], json!([100, 777]));
 
         let served = post(port, arena("33333333")).await;
         assert_eq!(served.json().unwrap()["status"], "existing");

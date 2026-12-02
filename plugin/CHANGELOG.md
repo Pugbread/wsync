@@ -21,6 +21,13 @@ History prior to the fork lives in
   paste keep their ChangeHistory recordings, so a daemon-driven bulk pull
   and a paste are still one Studio undo each
 
+### Opening a place connects it
+
+- With the WSync app running, opening a place that one of its projects lists
+  starts that project's daemon and connects; "Serve Project" is only left for
+  places no project lists. Studio opened before the app connects once the app
+  is up. `AutoConnect` off restores the clicks
+
 ### Multi-place games
 
 - Discovery no longer matches a daemon whose `placeIds` leave this place out,

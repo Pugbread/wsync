@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Opening a place in Studio starts its project's daemon and connects by itself
+  while the desktop app is running. New games and places no project lists still
+  ask first
 - A project that lists `placeIds` only syncs with those places on code scope.
   Opening another place of the same game used to connect to whichever daemon
   served the game, without a prompt, and Studio-first then replaced the
