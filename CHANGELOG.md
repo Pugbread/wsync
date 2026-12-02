@@ -71,6 +71,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `playtest start` and `playtest run` check that Studio holds the code on disk
+  (and only one copy of it) before they start, and list what differs instead of
+  testing something else. `--skip-sync-check` starts anyway
+- `--queue <seconds>` on `playtest start` and `run` waits for a running test, and
+  `playtest stop` no longer stops another session's test unless it names the job
+- `version` and `status` show the commit each build came from and warn when the
+  CLI and the daemon differ; `wsync version --check` lists the commits on the
+  remote this build lacks
+- `wsync lint <file>...` without `--path`, `--json` as another name for `--raw`
+  everywhere, and `playtest exec --timeout` above the 60 second cap uses the cap
 - Multi-place games: `wsync place add <place-id> --name <name>` gives another
   place of the game its own project file, sharing the code folders with the
   main place and keeping its own `Workspace` and `Lighting`. A fix on disk
@@ -198,6 +208,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `lint` lost the services the code lives in on large maps: the plugin caps one
+  answer and walked Workspace first. Each service is now read on its own when the
+  whole tree does not fit
+- The build commit in a binary built from a git worktree, or after a commit on
+  the same branch, could be an older one
 - A disk edit made while WSync was writing a Studio change to disk (or
   applying a connect), or within 300 ms after, was silently dropped as the
   write's echo. Events in that window are now held and delivered once it

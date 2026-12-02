@@ -482,6 +482,7 @@ wsync playtest clip --project . --context client:1 --seconds 8 --output ./captur
 wsync playtest stop --project . --raw
 wsync playtest logs --project . --job job-id --context client:1 --since-seq 42 --raw
 wsync playtest wait --project . --job job-id --context client:1 --timeout 30 --raw
+wsync playtest start --project . --queue 600 --wait --raw
 ```
 
 **Notes**
@@ -506,6 +507,8 @@ wsync playtest wait --project . --job job-id --context client:1 --timeout 30 --r
 - wait --context client:1 waits for that exact context to be ready; a different ready context does not satisfy it. start --wait pins its own returned job ID.
 - Exec results always include count. Returns without nil use value (one value or a dense array); returns containing nil use results with indexed slots {index:1,value:...} or {index:2,isNil:true}. Each returned value is serialized once so ordinary results retain the full 1 MiB envelope capacity.
 - The exec source timeout is separate from its request deadline: WSync reserves an additional 45 seconds for dispatch and multipart result transfer, so a valid near-deadline script is not cut off while returning its result.
+- `start` and `run` first wait for edits in flight and compare every synced script with disk. When Studio holds other code than the files, or two copies of a script, nothing starts and the paths are listed (`run`: a `notSynced` result, exit 5). Fix what is listed rather than debugging the test; `--skip-sync-check` starts anyway. A daemon or plugin that cannot answer only warns.
+- Studio runs one playtest at a time. `--queue <seconds>` on `start` and `run` waits for the running one to end instead of failing. WSync remembers which session started a test (`WSYNC_OWNER`, or the agent session the command runs in): `playtest stop` from another session is refused unless it names the job (`--job`) or uses `--force`.
 
 ---
 
@@ -997,7 +1000,7 @@ Runs `luau-lsp analyze` with named Roblox definitions and selectable live-Studio
 **Usage**
 
 ```sh
-wsync lint [--project <path>] [--port <port>] [--path <file-or-dir>]... [--data-model auto|studio|filesystem|loose] [--compile auto|required|off] [--luau-compile <path>] [--ignore <glob>]... [--scope-only|--owned-only] [--summary] [--raw] [--luau-lsp <path>] [--no-sourcemap] [--no-vendor-ignores] [-- <luau-lsp args>...]
+wsync lint [<file-or-dir>...] [--project <path>] [--port <port>] [--path <file-or-dir>]... [--data-model auto|studio|filesystem|loose] [--compile auto|required|off] [--luau-compile <path>] [--ignore <glob>]... [--scope-only|--owned-only] [--summary] [--raw] [--luau-lsp <path>] [--no-sourcemap] [--no-vendor-ignores] [-- <luau-lsp args>...]
 ```
 
 **Examples**
@@ -1010,6 +1013,7 @@ wsync lint --project . --path src/Server --owned-only --summary
 wsync lint --project . --data-model filesystem --raw
 wsync lint --project . --data-model loose --no-vendor-ignores
 wsync lint --project . --compile required --luau-compile /path/to/luau-compile
+wsync lint src/ReplicatedStorage/Shared/Config.luau --project . --raw
 ```
 
 **Notes**
@@ -1027,6 +1031,8 @@ wsync lint --project . --compile required --luau-compile /path/to/luau-compile
 - `--no-sourcemap` disables WSync DataModel coverage. Requiring `studio` or `filesystem` mode while disabling or replacing the generated sourcemap is rejected.
 - The narrowest `lint --path <file>` is the intended post-edit verification step; unrelated global diff output is not.
 - With an explicit --project, relative --path values are resolved against the selected project directory; absolute --path values remain absolute. Without --project, --path follows cwd. Tool and output file paths remain cwd-relative.
+- Files and directories can be given directly (`wsync lint src/A.luau`) or with `--path`, not both.
+- The live tree comes whole from places of any usual size. In a very large one each service is read on its own, and a warning names the services (normally only Workspace) that still did not fit.
 
 ---
 
@@ -1191,12 +1197,15 @@ wsync version [--project <path>] [--port <port>] [--raw]
 
 ```sh
 wsync version --project .
+wsync version --check
 ```
 
 **Notes**
 
 - Human and raw output include the daemon build commit and dirty state. The connected plugin reports its own build identity in the nested version response.
 - Binary, plugin, protocol number, and generated docs are released from one commit; a mismatch reported here means an unreleased or mixed install.
+- Every build so far calls itself 0.1.0, so `version` and `status` also compare the commit the CLI and the daemon were built from and warn when they differ.
+- `--check` needs no daemon: it fetches the remote of the checkout this binary was built from and lists the commits the build does not have.
 
 ---
 

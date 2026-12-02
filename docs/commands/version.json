@@ -5,10 +5,13 @@
   "description": "Prints the daemon version and build identity and, when reachable, the plugin version.",
   "usage": "wsync version [--project <path>] [--port <port>] [--raw]",
   "examples": [
-    "wsync version --project ."
+    "wsync version --project .",
+    "wsync version --check"
   ],
   "notes": [
     "Human and raw output include the daemon build commit and dirty state. The connected plugin reports its own build identity in the nested version response.",
-    "Binary, plugin, protocol number, and generated docs are released from one commit; a mismatch reported here means an unreleased or mixed install."
+    "Binary, plugin, protocol number, and generated docs are released from one commit; a mismatch reported here means an unreleased or mixed install.",
+    "Every build so far calls itself 0.1.0, so `version` and `status` also compare the commit the CLI and the daemon were built from and warn when they differ.",
+    "`--check` needs no daemon: it fetches the remote of the checkout this binary was built from and lists the commits the build does not have."
   ]
 }

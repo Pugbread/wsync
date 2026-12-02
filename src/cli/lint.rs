@@ -65,6 +65,21 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the live-tree fetch for the DataModel merge may take
 const LIVE_TREE_TIMEOUT_MS: u64 = 30_000;
 
+/// The services scripts index into; the rest of the DataModel is Studio's own
+const LIVE_SERVICES: [&str; 11] = [
+	"ReplicatedStorage",
+	"ReplicatedFirst",
+	"ServerScriptService",
+	"ServerStorage",
+	"StarterGui",
+	"StarterPack",
+	"StarterPlayer",
+	"Lighting",
+	"SoundService",
+	"Teams",
+	"Workspace",
+];
+
 /// Default vendor ignores (lint.json): dependency and tooling folders hidden
 /// unless `--no-vendor-ignores` or an explicit `--path` targets them.
 /// `Madwork*` and `.wsync-*` are prefix patterns; the rest match exactly
@@ -439,7 +454,20 @@ impl Lint {
 				report.strictness = "strict";
 
 				if report.live_truncated {
-					wsync_warn!("The live tree was truncated by the plugin — DataModel coverage is partial");
+					let services = tree
+						.get("partialServices")
+						.and_then(Value::as_array)
+						.map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+						.unwrap_or_default();
+
+					wsync_warn!(
+						"{} too large to read whole — types of what is deep inside may be missing",
+						if services.is_empty() {
+							"The live tree is".to_owned()
+						} else {
+							format!("In Studio, {services}:")
+						}
+					);
 				}
 			}
 			None => {
@@ -514,10 +542,60 @@ impl Lint {
 	}
 
 	fn fetch_live_tree(&self, client: &Client) -> Result<Value> {
-		client
-			.request_with_timeout("tree", json!({ "path": "", "depth": 1000 }), LIVE_TREE_TIMEOUT_MS)?
-			.into_value(false)
-			.context("The Studio plugin could not serve the live tree")
+		let fetch = |path: &str, depth: u32| {
+			client
+				.request_with_timeout("tree", json!({ "path": path, "depth": depth }), LIVE_TREE_TIMEOUT_MS)?
+				.into_value(false)
+				.context("The Studio plugin could not serve the live tree")
+		};
+
+		let tree = fetch("", 1000)?;
+
+		if tree.get("truncated").and_then(Value::as_bool) != Some(true) {
+			return Ok(tree);
+		}
+
+		// The plugin caps one answer, and walks Workspace first: on a big map
+		// the parts use it up and the services the code lives in come back
+		// empty. Asked for one at a time, each gets the whole cap
+		let mut tree = fetch("", 1)?;
+		let mut partial = Vec::new();
+		let mut visited = 0;
+
+		for service in tree
+			.pointer_mut("/root/children")
+			.and_then(Value::as_array_mut)
+			.into_iter()
+			.flatten()
+		{
+			let name = service
+				.get("name")
+				.and_then(Value::as_str)
+				.unwrap_or_default()
+				.to_owned();
+
+			if !LIVE_SERVICES.contains(&name.as_str()) {
+				continue;
+			}
+
+			let answer = fetch(&name, 1000)?;
+
+			visited += answer.get("visitedNodes").and_then(Value::as_u64).unwrap_or(0);
+
+			if answer.get("truncated").and_then(Value::as_bool) == Some(true) {
+				partial.push(name);
+			}
+
+			if let Some(root) = answer.get("root") {
+				*service = root.clone();
+			}
+		}
+
+		tree["truncated"] = json!(!partial.is_empty());
+		tree["partialServices"] = json!(partial);
+		tree["visitedNodes"] = json!(visited);
+
+		Ok(tree)
 	}
 
 	/// The default vendor patterns minus any pattern an explicit `--path`

@@ -141,7 +141,8 @@
     "wsync playtest clip --project . --context client:1 --seconds 8 --output ./captures/client-1.mp4 --raw",
     "wsync playtest stop --project . --raw",
     "wsync playtest logs --project . --job job-id --context client:1 --since-seq 42 --raw",
-    "wsync playtest wait --project . --job job-id --context client:1 --timeout 30 --raw"
+    "wsync playtest wait --project . --job job-id --context client:1 --timeout 30 --raw",
+    "wsync playtest start --project . --queue 600 --wait --raw"
   ],
   "notes": [
     "`run --script <file>` owns the complete foreground lifecycle: it starts a Studio playtest, waits for the selected `--context` (`server` by default), injects the playscript, streams progress, prints the return value, and stops the playtest without another WSync invocation.",
@@ -163,6 +164,8 @@
     "Existing-job operations accept --job <ID>: status, contexts, wait, exec, logs, ui, input, capture, clip, stop, and request. A stale generation cannot select or mutate a newer runtime. Pin the job returned by start when coordinating multiple agents. start itself creates a new generation and rejects --job.",
     "wait --context client:1 waits for that exact context to be ready; a different ready context does not satisfy it. start --wait pins its own returned job ID.",
     "Exec results always include count. Returns without nil use value (one value or a dense array); returns containing nil use results with indexed slots {index:1,value:...} or {index:2,isNil:true}. Each returned value is serialized once so ordinary results retain the full 1 MiB envelope capacity.",
-    "The exec source timeout is separate from its request deadline: WSync reserves an additional 45 seconds for dispatch and multipart result transfer, so a valid near-deadline script is not cut off while returning its result."
+    "The exec source timeout is separate from its request deadline: WSync reserves an additional 45 seconds for dispatch and multipart result transfer, so a valid near-deadline script is not cut off while returning its result.",
+    "`start` and `run` first wait for edits in flight and compare every synced script with disk. When Studio holds other code than the files, or two copies of a script, nothing starts and the paths are listed (`run`: a `notSynced` result, exit 5). Fix what is listed rather than debugging the test; `--skip-sync-check` starts anyway. A daemon or plugin that cannot answer only warns.",
+    "Studio runs one playtest at a time. `--queue <seconds>` on `start` and `run` waits for the running one to end instead of failing. WSync remembers which session started a test (`WSYNC_OWNER`, or the agent session the command runs in): `playtest stop` from another session is refused unless it names the job (`--job`) or uses `--force`."
   ]
 }
