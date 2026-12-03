@@ -235,7 +235,7 @@ async fn join_arena(daemon: &TestDaemon) -> (FakePlugin, Value, String) {
 fn add_writes_a_project_that_shares_the_code_and_keeps_its_own_map() {
 	let sandbox = CliSandbox::new();
 	let dir = game(&sandbox);
-	let root = dir.path().to_str().unwrap().to_owned();
+	let root = dir.path().canonicalize().unwrap().to_str().unwrap().to_owned();
 
 	let project: Value = serde_json::from_str(&fs::read_to_string(arena_file(&dir)).unwrap()).unwrap();
 

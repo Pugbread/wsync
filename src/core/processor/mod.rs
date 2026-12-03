@@ -9,6 +9,7 @@ use std::{
 	path::Path,
 	sync::{Arc, Mutex},
 	thread::Builder,
+	time::Duration,
 };
 
 use super::{
@@ -30,6 +31,11 @@ use crate::{
 
 pub mod read;
 pub mod write;
+
+/// How often watched roots are checked for having been replaced: another
+/// place's daemon swaps a whole shared root in one rename, and on Windows and
+/// Linux a watch follows the directory that was moved away
+const WATCH_RENEWAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +99,7 @@ impl Processor {
 			.spawn(move || -> Result<()> {
 				let vfs_receiver = vfs.receiver();
 				let client_receiver = receiver;
+				let renew = crossbeam_channel::tick(WATCH_RENEWAL);
 
 				loop {
 					select! {
@@ -103,6 +110,11 @@ impl Processor {
 							vfs.pause();
 							handler.on_client_event(request?);
 							vfs.resume();
+						}
+						recv(renew) -> _ => {
+							for path in vfs.renew_watches() {
+								handler.on_vfs_event(VfsEvent::Create(path));
+							}
 						}
 						recv(fence_receiver) -> fence => {
 							// `select!` picks among ready channels at random, so

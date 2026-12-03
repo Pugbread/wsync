@@ -1104,14 +1104,7 @@ fn own_paths(tree: &Tree, id: Ref, workspace_dir: &Path) -> Vec<PathBuf> {
 
 /// Moves `source` into the backlog under `live`'s workspace-relative path
 fn keep(state: &AppState, workspace_dir: &Path, live: &Path, source: &Path) -> usize {
-	let Some(relative) = live
-		.strip_prefix(workspace_dir)
-		.ok()
-		.and_then(Path::to_str)
-		.map(|path| path.replace('\\', "/"))
-	else {
-		return 0;
-	};
+	let relative = conflict::content::workspace_relative(live, workspace_dir);
 
 	usize::from(
 		state

@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: the first connect of an additional place failed with "has no file in
+  the project", and the disk side of a conflict was replaced without going to
+  the backlog. Workspace-relative paths now use `/` on every platform
+- Windows and Linux: when one place's connect replaced a shared root, the
+  daemons of the game's other places kept watching the folder that was moved
+  away and missed every later edit until they were restarted
+
 ### Changed
 
 - Opening a place in Studio starts its project's daemon and connects by itself
