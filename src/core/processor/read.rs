@@ -1,6 +1,6 @@
 use std::{
 	collections::{HashMap, HashSet},
-	path::Path,
+	path::{Path, PathBuf},
 };
 
 use log::{error, trace};
@@ -175,7 +175,7 @@ fn process_changes_inner(id: Ref, tree: &mut Tree, vfs: &Vfs, before: &mut Optio
 	let snapshot = snapshot.or_else(|| match source {
 		SourceKind::Path(path) => {
 			let name = &tree.get_instance(id)?.name;
-			find_class_change(path, name, &meta.context, tree, vfs)
+			find_class_change(id, path, name, &meta.context, tree, vfs)
 		}
 		_ => None,
 	});
@@ -342,6 +342,61 @@ fn pair_children(tree: &Tree, parent: Ref, children: &mut [Snapshot]) -> Vec<Ref
 	unpaired
 }
 
+/// A built-in flat file is the instance name plus a literal suffix.
+/// Probe those names and the folder form in a wide directory. The number
+/// of probes is independent of the sibling count. Fall back to readdir
+/// when templates, spelling, or competing forms need the original order.
+fn replacement_paths(
+	id: Ref,
+	old: &Path,
+	name: &str,
+	context: &Context,
+	tree: &Tree,
+	vfs: &Vfs,
+) -> Option<Vec<PathBuf>> {
+	let parent = old.parent()?;
+	if !context.uses_builtin_rules()
+		|| Path::new(name).file_name()? != name
+		|| tree.get_instance(tree.get_instance(id)?.parent())?.children().len() < 64
+	{
+		return None;
+	}
+
+	let mut found = None;
+	let mut check = |path: PathBuf| -> Option<()> {
+		if path == old || found.as_ref() == Some(&path) || !vfs.exists(&path) || tree.get_ids(&path).is_some() {
+			return Some(());
+		}
+		// A synthesized spelling can hit a different name on a
+		// case-insensitive volume. Re-list symlinks and aliases too.
+		if found.is_some() || std::fs::canonicalize(&path).ok()? != path {
+			return None;
+		}
+		found = Some(path);
+		Some(())
+	};
+	check(parent.join(name))?;
+	for rule in context.sync_rules() {
+		if rule.middleware == crate::middleware::Middleware::InstanceData {
+			continue;
+		}
+		let Some(pattern) = &rule.pattern else { continue };
+		let suffix = pattern.as_str().strip_prefix('*')?;
+		if !suffix.starts_with('.') || suffix.contains(['*', '?', '[', '/', '\\']) {
+			return None;
+		}
+		// A rule without an explicit suffix uses file_stem, which removes
+		// just the final extension (including for *.project.json).
+		let suffix = match rule.suffix.as_deref() {
+			Some(explicit) if explicit == suffix => explicit,
+			Some(_) => return None,
+			None => &suffix[suffix.rfind('.')?..],
+		};
+		check(parent.join(format!("{name}{suffix}")))?;
+	}
+	Some(found.into_iter().collect())
+}
+
 /// The instance whose source is gone may not be gone at all. A rename that
 /// changes a script's suffix (`X.server.luau` → `X.luau`) reaches the
 /// processor as the old path's deletion and the new path's creation, and the
@@ -353,13 +408,15 @@ fn pair_children(tree: &Tree, parent: Ref, children: &mut [Snapshot]) -> Vec<Ref
 /// name, the instance changed class instead: its snapshot, processed against
 /// the same ref, becomes one class-change update.
 ///
-/// Cheap on the common path — a real deletion costs one directory listing:
-/// names are resolved from the sync rules before any candidate is read.
-fn find_class_change(path: &Path, name: &str, context: &Context, tree: &Tree, vfs: &Vfs) -> Option<Snapshot> {
+/// Names are resolved from the sync rules before any candidate is read.
+fn find_class_change(id: Ref, path: &Path, name: &str, context: &Context, tree: &Tree, vfs: &Vfs) -> Option<Snapshot> {
 	let parent = path.parent()?;
-	let entries = vfs.read_dir(parent).ok()?;
+	let entries = replacement_paths(id, path, name, context, tree, vfs).or_else(|| vfs.read_dir(parent).ok())?;
 
 	for entry in entries {
+		if context.uses_builtin_rules() && !entry.get_name().starts_with(name) {
+			continue;
+		}
 		if entry == path || tree.get_ids(&entry).is_some() {
 			continue;
 		}
@@ -718,6 +775,36 @@ mod tests {
 
 		assert_class_change(&deleted, tests, "Script");
 		assert!(created.is_empty(), "{created:#?}");
+	}
+
+	#[test]
+	fn wide_directory_replacements_keep_dotted_names_and_detect_ambiguity() {
+		let names = (0..100).map(|index| format!("Item.{index}.luau")).collect::<Vec<_>>();
+		let files = names.iter().map(|name| (name.as_str(), "return 1")).collect::<Vec<_>>();
+		let mut fixture = Fixture::new(&files);
+		let first = fixture.child("Item.1");
+		let next = fixture.child("Item.2");
+		let gone = fixture.child("Item.3");
+		let old = fixture.path(&names[1]);
+		let new = fixture.path("Item.1.server.lua");
+		fs::rename(&old, &new).unwrap();
+		let context = fixture.tree.get_meta(first).unwrap().context.clone();
+		let paths = |name: &str| replacement_paths(first, &old, name, &context, &fixture.tree, &fixture.vfs);
+		assert!(paths("../Item.1").is_none());
+		let competitor = fixture.path("Item.1.local.luau");
+		fs::write(&competitor, "print(2)").unwrap();
+		assert!(paths("Item.1").is_none(), "ambiguous forms need directory order");
+		fs::remove_file(&competitor).unwrap();
+		assert_class_change(&fixture.event(&names[1]), first, "Script");
+		assert!(fixture.event("Item.1.server.lua").is_empty());
+		assert_eq!(fixture.child("Item.1"), first);
+
+		fs::remove_file(fixture.path(&names[2])).unwrap();
+		fs::create_dir(fixture.path("Item.2")).unwrap();
+		assert_class_change(&fixture.event(&names[2]), next, "Folder");
+		fs::remove_file(fixture.path(&names[3])).unwrap();
+		assert_eq!(fixture.event(&names[3]).removals, vec![gone]);
+		assert!(fixture.tree.exists(fixture.child("Item.30")));
 	}
 
 	#[test]
