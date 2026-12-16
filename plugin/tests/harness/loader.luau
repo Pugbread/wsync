@@ -25,14 +25,16 @@ local WSync = {
 	Util = ref("Util"),
 	Lib = { Dom = ref("Dom"), Base64 = ref("Base64"), Sha256 = ref("Sha256") },
 	Remote = {
+		__module = "Remote",
 		BufferHash = ref("BufferHash"),
 		SourceHash = ref("SourceHash"),
 		SourceCache = ref("SourceCache"),
 		Error = ref("RemoteError"),
 	},
 	Helpers = { equals = ref("equals"), generateRef = ref("generateRef") },
-	Packages = { Signal = ref("Signal") },
-	Transport = { Hex = ref("Hex") },
+	Place = ref("SocketPlace"),
+	Packages = { Signal = ref("Signal"), Promise = ref("Promise") },
+	Transport = { Hex = ref("Hex"), Inbox = ref("Inbox"), Error = ref("TransportError"), Http = ref("Http") },
 }
 
 local core = {
@@ -60,6 +62,7 @@ processor.Read = ref("Read")
 processor.Write = ref("Write")
 
 local SCRIPTS = {
+	WebSocket = scriptFor(WSync.Transport),
 	Bulk = scriptFor({ Parent = WSync.Remote }),
 	Read = scriptFor(processor),
 	Write = scriptFor(processor),
@@ -67,7 +70,12 @@ local SCRIPTS = {
 	Snapshot = scriptFor(core),
 }
 
+Fakes.Promise = {}
 local STUBS = {
+	Remote = { onTransportDisconnect = function() end },
+	SocketPlace = { Name = "Scratch" },
+	Http = {},
+	Promise = Fakes.Promise,
 	Types = {},
 	Log = Fakes.Log,
 	Config = Fakes.Config,

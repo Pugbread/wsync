@@ -47,6 +47,8 @@ const MODULES = {
 	Error: "Core/Error.luau",
 	TransportError: "Transport/Error.luau",
 	Hex: "Transport/Hex.luau",
+	Inbox: "Transport/Inbox.luau",
+	WebSocket: "Transport/WebSocket.luau",
 	Base64: "Lib/Base64.luau",
 	Sha256: "Lib/Sha256.luau",
 	BufferHash: "Remote/BufferHash.luau",
