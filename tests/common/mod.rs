@@ -392,6 +392,10 @@ pub struct FakePluginScript {
 	pub subtrees: HashMap<String, Value>,
 	/// `source_read` byte stores: script ref hex → full contents
 	pub sources: HashMap<String, Vec<u8>>,
+	/// Opt in to the bounded source_read extension. Legacy peers omit it.
+	pub batch_sources: bool,
+	/// Simulated time in the editor per source request, for the transfer benchmark.
+	pub source_read_delay: Duration,
 	/// Refs whose served bytes are corrupted (first byte flipped) while the
 	/// claims still advertise the original digest
 	pub corrupt: HashSet<String>,
@@ -547,37 +551,55 @@ pub async fn spawn_fake_plugin(daemon: &TestDaemon, name: &str, script: FakePlug
 					let reference = args.get("ref").and_then(Value::as_str).unwrap_or_default();
 
 					match script.subtrees.get(reference) {
+						Some(snapshot) if script.batch_sources => {
+							ok_response(request_id, json!({ "snapshot": snapshot, "sourceReadBatch": 1 }))
+						}
 						Some(snapshot) => ok_response(request_id, json!({ "snapshot": snapshot })),
 						None => err_response(request_id, "NOT_FOUND", "no such subtree"),
 					}
 				}
 				"source_read" => {
-					let reference = args.get("ref").and_then(Value::as_str).unwrap_or_default();
-					let offset = args.get("offset").and_then(Value::as_u64).unwrap_or_default() as usize;
-					let max_len = args.get("maxLen").and_then(Value::as_u64).unwrap_or(65536) as usize;
-
-					match script.sources.get(reference) {
-						Some(bytes) => {
-							let mut bytes = bytes.clone();
-
-							if script.corrupt.contains(reference) {
-								if let Some(first) = bytes.first_mut() {
-									*first ^= 0xFF;
-								}
+					if !script.source_read_delay.is_zero() {
+						tokio::time::sleep(script.source_read_delay).await;
+					}
+					let read = |entry: &Value| -> Option<Value> {
+						let reference = entry.get("ref")?.as_str()?;
+						let offset = entry.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+						let max_len = entry.get("maxLen").and_then(Value::as_u64).unwrap_or(65536) as usize;
+						let bytes = script.sources.get(reference)?;
+						let end = (offset + max_len).min(bytes.len());
+						let mut part = bytes[offset.min(bytes.len())..end].to_vec();
+						if offset == 0 && script.corrupt.contains(reference) {
+							if let Some(first) = part.first_mut() {
+								*first ^= 0xFF;
 							}
-
-							let end = (offset + max_len).min(bytes.len());
-							let part = &bytes[offset.min(bytes.len())..end];
-
-							ok_response(
-								request_id,
-								json!({
-									"data": base64::engine::general_purpose::STANDARD.encode(part),
-									"eof": end >= bytes.len(),
-									"totalBytes": bytes.len(),
-								}),
-							)
 						}
+						Some(json!({
+							"data": base64::engine::general_purpose::STANDARD.encode(part),
+							"eof": end >= bytes.len(),
+							"totalBytes": bytes.len(),
+						}))
+					};
+					let result = if let Some(entries) = args["entries"].as_array() {
+						assert!(script.batch_sources);
+						assert!((1..=64).contains(&entries.len()));
+						let total: u64 = entries.iter().map(|entry| entry["maxLen"].as_u64().unwrap()).sum();
+						assert!(total <= 256 * 1024);
+						let parts: Option<Vec<_>> = entries
+							.iter()
+							.map(|entry| {
+								assert!((1..=65536).contains(&entry["maxLen"].as_u64().unwrap()));
+								let mut part = read(entry)?;
+								part["ref"] = entry["ref"].clone();
+								Some(part)
+							})
+							.collect();
+						parts.map(|parts| json!({"parts": parts}))
+					} else {
+						read(&args)
+					};
+					match result {
+						Some(value) => ok_response(request_id, value),
 						None => err_response(request_id, "NOT_FOUND", "no such source"),
 					}
 				}

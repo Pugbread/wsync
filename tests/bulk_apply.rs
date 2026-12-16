@@ -639,3 +639,130 @@ async fn prune_removes_only_completed_transfers_by_age_and_count() {
 
 	plugin.abort();
 }
+
+/// Same fenced transfer on either side of capability negotiation. Include
+/// an empty source and one that crosses the legacy chunk boundary.
+async fn exercise_source_pull(count: usize, batch_sources: bool, delay: Duration, corrupt: bool) -> (usize, Duration) {
+	let daemon = start_daemon(None);
+	let hello = child_ref_in(&daemon, "ReplicatedStorage", "Hello").await.unwrap();
+	let root = service_ref(&daemon, "ReplicatedStorage").await.unwrap();
+	let mut children = Vec::new();
+	let mut sources = HashMap::new();
+	let mut expected = Vec::new();
+	for index in 0..count {
+		let (name, key) = if index == 0 {
+			("Hello".to_owned(), hello.clone())
+		} else {
+			(format!("Mod{index}"), format!("{index:032x}"))
+		};
+		let text = match index {
+			1 => String::new(),
+			2 => "x".repeat(65537),
+			3..=8 => "z".repeat(65536),
+			_ => format!("-- {}\nreturn {index}\n", "m".repeat(3000)),
+		};
+		children.push(script_node(&key, &name, "ModuleScript"));
+		expected.push((format!("{name}.luau"), text.clone()));
+		sources.insert(key, text.into_bytes());
+	}
+	let subtree = json!({
+		"id": root, "name": "ReplicatedStorage", "class": "ReplicatedStorage",
+		"properties": {}, "children": children, "sources": source_claims(&sources),
+	});
+	let plugin = spawn_fake_plugin(
+		&daemon,
+		"source-transfer",
+		FakePluginScript {
+			subtrees: HashMap::from([(root, subtree)]),
+			batch_sources,
+			source_read_delay: delay,
+			corrupt: if corrupt {
+				HashSet::from([hello.clone()])
+			} else {
+				HashSet::new()
+			},
+			sources,
+			..FakePluginScript::default()
+		},
+	)
+	.await;
+	let start = std::time::Instant::now();
+	let receipt = commit_hello_update(&daemon, &hello, "source-pull").await;
+	let elapsed = start.elapsed();
+	let calls = plugin.events().iter().filter(|event| *event == "source_read").count();
+	if corrupt {
+		assert_eq!(receipt["ok"], false);
+		assert!(
+			receipt["error"].as_str().unwrap().contains("SHA-256 mismatch"),
+			"{receipt}"
+		);
+		assert_eq!(
+			fs::read_to_string(daemon.src_dir().join("Hello.luau")).unwrap(),
+			"return \"hello\"\n"
+		);
+		assert!(!daemon.src_dir().join("Mod1.luau").exists());
+	} else {
+		assert_eq!(receipt["ok"], true, "receipt: {receipt}");
+		for (name, text) in expected {
+			assert_eq!(fs::read_to_string(daemon.src_dir().join(name)).unwrap(), text);
+		}
+	}
+	(calls, elapsed)
+}
+
+#[tokio::test]
+async fn grouped_sources_keep_limits_verify_hashes_and_fall_back_for_large_files() {
+	let (calls, _) = exercise_source_pull(192, true, Duration::ZERO, false).await;
+	assert!((6..=10).contains(&calls), "unexpected request count: {calls}");
+	let (calls, _) = exercise_source_pull(2, true, Duration::ZERO, true).await;
+	assert_eq!(calls, 1, "corruption must abort without retrying consumed captures");
+}
+
+#[tokio::test]
+#[ignore = "loopback comparison of complete legacy and grouped transfers"]
+async fn measure_fenced_source_pull() {
+	for delay in [Duration::ZERO, Duration::from_millis(3)] {
+		for batch in [false, true] {
+			let (calls, elapsed) = exercise_source_pull(512, batch, delay, false).await;
+			eprintln!("512 scripts, per-request delay {delay:?}, batch {batch}: {calls} source reads in {elapsed:?}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn current_manifest_skips_only_byte_identical_sources() {
+	let daemon = start_daemon(None);
+	let unchanged = grow_second_module(&daemon).await;
+	let hello = child_ref_in(&daemon, "ReplicatedStorage", "Hello").await.unwrap();
+	let root = service_ref(&daemon, "ReplicatedStorage").await.unwrap();
+	// The changed script has exactly the same byte length as the tree copy.
+	let sources = HashMap::from([
+		(hello.clone(), b"return \"world\"\n".to_vec()),
+		(unchanged.clone(), b"return \"mod-a\"\n".to_vec()),
+	]);
+	let subtree = json!({
+		"id": root, "name": "ReplicatedStorage", "class": "ReplicatedStorage", "properties": {},
+		"children": [script_node(&hello, "Hello", "ModuleScript"), script_node(&unchanged, "ModA", "ModuleScript")],
+		"sources": source_claims(&sources),
+	});
+	let plugin = spawn_fake_plugin(
+		&daemon,
+		"exact-source-reuse",
+		FakePluginScript {
+			subtrees: HashMap::from([(root, subtree)]),
+			batch_sources: true,
+			// No plugin byte store for ModA. Its current manifest must suffice.
+			sources: HashMap::from([(hello.clone(), sources[&hello].clone())]),
+			..FakePluginScript::default()
+		},
+	)
+	.await;
+	let receipt = commit_hello_update(&daemon, &hello, "identical-source").await;
+	assert_eq!(receipt["ok"], true, "{receipt}");
+	assert_eq!(fs::read(daemon.src_dir().join("Hello.luau")).unwrap(), sources[&hello]);
+	assert_eq!(
+		fs::read(daemon.src_dir().join("ModA.luau")).unwrap(),
+		sources[&unchanged]
+	);
+	assert_eq!(plugin.events().iter().filter(|op| *op == "source_read").count(), 1);
+}

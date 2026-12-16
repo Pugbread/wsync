@@ -25,7 +25,7 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 local WSync = script:FindFirstAncestor("WSync")
 
 local SyncScope = require(WSync.SyncScope)
-local Sha256 = require(WSync.Lib.Sha256)
+local SourceHash = require(WSync.Remote.SourceHash)
 local SourceWrites = require(WSync.Lib.Dom.SourceWrites)
 local Hex = require(WSync.Transport.Hex)
 
@@ -205,7 +205,7 @@ function Sync.ops.verify_sources(args: Args, _ctx)
 						-- Different sizes already decide it; skip the hash
 						result.match = false
 					else
-						local sha256 = Sha256.hash(text)
+						local sha256 = SourceHash.hex(instance, text)
 
 						result.sha256 = sha256
 						result.match = sha256 == string.lower(entry.sha256)
@@ -217,7 +217,7 @@ function Sync.ops.verify_sources(args: Args, _ctx)
 						end
 					end
 
-					if editor ~= nil and committed ~= nil then
+					if editor ~= nil and committed ~= nil and editor ~= committed then
 						local committedText = normalize(committed)
 
 						if committedText ~= text then

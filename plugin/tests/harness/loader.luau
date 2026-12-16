@@ -23,7 +23,13 @@ local WSync = {
 	Config = ref("Config"),
 	SyncScope = ref("SyncScope"),
 	Util = ref("Util"),
-	Lib = { Dom = ref("Dom") },
+	Lib = { Dom = ref("Dom"), Base64 = ref("Base64"), Sha256 = ref("Sha256") },
+	Remote = {
+		BufferHash = ref("BufferHash"),
+		SourceHash = ref("SourceHash"),
+		SourceCache = ref("SourceCache"),
+		Error = ref("RemoteError"),
+	},
 	Helpers = { equals = ref("equals"), generateRef = ref("generateRef") },
 	Packages = { Signal = ref("Signal") },
 	Transport = { Hex = ref("Hex") },
@@ -54,6 +60,7 @@ processor.Read = ref("Read")
 processor.Write = ref("Write")
 
 local SCRIPTS = {
+	Bulk = scriptFor({ Parent = WSync.Remote }),
 	Read = scriptFor(processor),
 	Write = scriptFor(processor),
 	Processor = processor,

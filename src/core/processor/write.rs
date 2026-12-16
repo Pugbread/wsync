@@ -391,13 +391,15 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 				tree.insert_instance_with_ref(snapshot, parent_id);
 			}
 		} else if let Some(mut meta) = write_instance(true, &mut path, &mut snapshot, parent_meta, vfs)? {
-			let snapshot = snapshot.with_meta(meta.clone());
+			// The tree consumes just this node. Move its descendants into the
+			// next level instead of cloning the entire subtree at each depth.
+			let id = snapshot.id;
+			let children = std::mem::take(&mut snapshot.children);
+			tree.insert_instance_with_ref(snapshot.with_meta(meta.clone()), parent_id);
 
-			tree.insert_instance_with_ref(snapshot.clone(), parent_id);
-
-			for mut child in snapshot.children {
-				child.properties = validate_properties(child.properties.clone(), meta.context.syncback_filter());
-				add_non_project_instances(snapshot.id, &path, child, &mut meta, tree, vfs, nesting.child())?;
+			for mut child in children {
+				child.properties = validate_properties(child.properties, meta.context.syncback_filter());
+				add_non_project_instances(id, &path, child, &mut meta, tree, vfs, nesting.child())?;
 			}
 		}
 
@@ -443,12 +445,13 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			.with_context(&parent_meta.context)
 			.with_source(source);
 
-		snapshot.meta = meta;
-		tree.insert_instance_with_ref(snapshot.clone(), parent_id);
+		let name = snapshot.name.clone();
+		let children = std::mem::take(&mut snapshot.children);
+		tree.insert_instance_with_ref(snapshot.with_meta(meta), parent_id);
 
-		let filter = snapshot.meta.context.syncback_filter();
+		let filter = parent_meta.context.syncback_filter();
 
-		for mut child in snapshot.children {
+		for mut child in children {
 			child.properties = validate_properties(child.properties, filter);
 			add_project_instances(
 				parent_id,
@@ -462,7 +465,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			)?;
 		}
 
-		parent_node.tree.insert(snapshot.name, node);
+		parent_node.tree.insert(name, node);
 
 		Ok(())
 	}

@@ -33,7 +33,7 @@ local Hex = require(WSync.Transport.Hex)
 local Http = require(WSync.Transport.Http)
 local Paths = require(WSync.Remote.Paths)
 local generateRef = require(WSync.Helpers.generateRef)
-local Sha256 = require(WSync.Lib.Sha256)
+local SourceHash = require(WSync.Remote.SourceHash)
 
 local Meta = require(script.Parent.Meta)
 local ReadProcessor = require(script.Parent.Processor.Read)
@@ -77,9 +77,12 @@ local function sourceHashOf(instance: Instance): string?
 		return nil
 	end
 
-	local normalized = (source :: string):gsub("\r\n", "\n")
+	local normalized = source :: string
+	if string.find(normalized, "\r", 1, true) then
+		normalized = normalized:gsub("\r\n", "\n")
+	end
 
-	return Sha256.hash(normalized)
+	return SourceHash.hex(instance, normalized)
 end
 
 --- The synced descendants of a Studio-only instance, relative to it. Mirrors
