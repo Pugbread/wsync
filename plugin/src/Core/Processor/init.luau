@@ -3,7 +3,6 @@ local WSync = script:FindFirstAncestor("WSync")
 local Dom = require(WSync.Lib.Dom)
 
 local Log = require(WSync.Log)
-local Util = require(WSync.Util)
 local Types = require(WSync.Types)
 local Config = require(WSync.Config)
 local SyncScope = require(WSync.SyncScope)
@@ -44,6 +43,22 @@ function Processor.new(tree, transport)
 	return setmetatable(self, Processor)
 end
 
+-- Stable compaction keeps the order without searching and shifting the
+-- entire array for every change beneath a package.
+local function filterPackages(items, instanceFor)
+	local kept = 0
+	for _, item in items do
+		local instance = instanceFor(item)
+		if not instance or not isPackageDescendant(instance) then
+			kept += 1
+			items[kept] = item
+		end
+	end
+	for i = #items, kept + 1, -1 do
+		items[i] = nil
+	end
+end
+
 function Processor:init(snapshot: Types.Snapshot, initialSyncPriority: string): Types.Changes
 	Log.trace("Hydrating initial snapshot..")
 
@@ -58,48 +73,19 @@ function Processor:init(snapshot: Types.Snapshot, initialSyncPriority: string): 
 	local changes = Changes.new()
 
 	for _, child in snapshot.children do
-		changes:join(self:diff(child, snapshot.id, initialSyncPriority == "Client"))
+		self:diff(child, snapshot.id, initialSyncPriority == "Client", changes)
 	end
 
 	if initialSyncPriority == "Server" and not Config:get("OverridePackages") then
-		local temp = {}
-
-		for _, snapshot in changes.additions do
-			local instance = self.tree:getInstance(snapshot.parent)
-
-			if instance and isPackageDescendant(instance) then
-				table.insert(temp, snapshot)
-			end
-		end
-
-		for i, snapshot in temp do
-			table.remove(changes.additions, table.find(changes.additions, snapshot))
-			temp[i] = nil
-		end
-
-		for _, snapshot in changes.updates do
-			local instance = self.tree:getInstance(snapshot.id)
-
-			if instance and isPackageDescendant(instance) then
-				table.insert(temp, snapshot)
-			end
-		end
-
-		for i, snapshot in temp do
-			table.remove(changes.updates, table.find(changes.updates, snapshot))
-			temp[i] = nil
-		end
-
-		for _, instance in changes.removals do
-			if isPackageDescendant(instance) then
-				table.insert(temp, instance)
-			end
-		end
-
-		for i, instance in temp do
-			table.remove(changes.removals, table.find(changes.removals, instance))
-			temp[i] = nil
-		end
+		filterPackages(changes.additions, function(addition)
+			return self.tree:getInstance(addition.parent)
+		end)
+		filterPackages(changes.updates, function(update)
+			return self.tree:getInstance(update.id)
+		end)
+		filterPackages(changes.removals, function(instance)
+			return instance
+		end)
 	end
 
 	return changes
@@ -108,38 +94,56 @@ end
 function Processor:hydrate(snapshot: Types.Snapshot, instance: Instance)
 	self.tree:insertInstance(instance, snapshot.id, snapshot.meta)
 
-	local children = instance:GetChildren()
-	local hydrated = table.create(#children, false)
+	if #snapshot.children == 0 then
+		return
+	end
 
-	for _, snapshotChild in snapshot.children do
-		for index, child in children do
-			if hydrated[index] then
-				continue
-			end
+	-- Queue only names and classes requested by disk. Studio siblings with
+	-- the same name and class are consumed in GetChildren order, skipping
+	-- exclusion markers without taking a match from another sibling.
+	local wanted = {}
+	for _, entry in snapshot.children do
+		local classes = wanted[entry.name]
+		if not classes then
+			classes = {}
+			wanted[entry.name] = classes
+		end
+		if not classes[entry.class] then
+			classes[entry.class] = { first = 1 }
+		end
+	end
 
-			if child.Name == snapshotChild.name and child.ClassName == snapshotChild.class then
-				if ReadProcessor.isExcluded(child) then
-					-- `AvoidSync` / `--!ignoresync` (SyncScope): the instance
-					-- is never paired with its file. Unpaired, the file is
-					-- disk-only to the diff — Studio-first moves it to the
-					-- backlog — and the instance stays untracked, so nothing
-					-- it does reaches disk. Marked so removing the marker
-					-- brings it back; a same-named sibling without one may
-					-- still claim the file
-					self.read:markExcluded(child)
-					continue
-				end
+	for _, child in instance:GetChildren() do
+		local classes = wanted[child.Name]
+		local queue = classes and classes[child.ClassName]
+		if queue then
+			table.insert(queue, child)
+		end
+	end
 
-				self:hydrate(snapshotChild, child)
-				hydrated[index] = true
+	for _, entry in snapshot.children do
+		local queue = wanted[entry.name][entry.class]
+		while queue.first <= #queue do
+			local child = queue[queue.first]
+			queue.first += 1
+			if ReadProcessor.isExcluded(child) then
+				self.read:markExcluded(child)
+			else
+				self:hydrate(entry, child)
 				break
 			end
 		end
 	end
 end
 
-function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPriority: boolean): Types.Changes
-	local changes = Changes.new()
+function Processor:diff(
+	snapshot: Types.Snapshot,
+	parent: Types.Ref,
+	clientPriority: boolean,
+	batch: Types.Changes?
+): Types.Changes
+	-- Descendants append directly to the same batch in traversal order.
+	local changes = batch or Changes.new()
 
 	-- Code scope (Design §7.0): only the four allowlisted classes enter the
 	-- connect diff. A code-scope daemon never serves anything else, so this
@@ -224,11 +228,13 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 		end
 	end
 
-	-- Diff snapshot children, find new ones
+	-- Refs are buffers. Index by their bytes, as Tree does, because getId
+	-- returns a fresh buffer. The diff below still follows Studio order.
+	local byId = {}
 	for _, child in snapshot.children do
-		local childInstance = self.tree:getInstance(child.id)
-
-		if not childInstance and (not codeScope or SyncScope.isCodeClass(child.class)) then
+		if self.tree:getInstance(child.id) then
+			byId[buffer.tostring(child.id)] = child
+		elseif not codeScope or SyncScope.isCodeClass(child.class) then
 			changes:add(child, snapshot.id)
 		end
 	end
@@ -242,11 +248,8 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 		local childId = self.tree:getId(child)
 
 		if childId then
-			local childSnapshot = Util.find(snapshot.children, function(child)
-				return equals(child.id, childId)
-			end)
-
-			changes:join(self:diff(childSnapshot, snapshot.id, clientPriority))
+			local childSnapshot = byId[buffer.tostring(childId)]
+			self:diff(childSnapshot, snapshot.id, clientPriority, changes)
 		elseif ReadProcessor.isExcluded(child) then
 			-- `AvoidSync` / `--!ignoresync` (SyncScope): not Studio-only
 			-- content for the daemon to write out — the instance is in

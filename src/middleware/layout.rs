@@ -164,8 +164,9 @@ pub fn is_excluded(path: &Path, context: &Context) -> bool {
 /// The init-file reading of a file, if its name matches a child pattern
 /// (first matching rule wins, exactly as for a lone init file)
 pub fn init_candidate(path: &Path, context: &Context) -> Option<InitCandidate> {
+	let file_name = Path::new(path.file_name()?);
 	context.sync_rules().iter().enumerate().find_map(|(index, rule)| {
-		rule.resolve_child(path)
+		rule.resolve_child_named(path, file_name)
 			.filter(|resolved| scope_allows_rule(context, &resolved.middleware, path))
 			.map(|resolved| InitCandidate {
 				path: path.to_owned(),
@@ -266,20 +267,12 @@ pub fn read_layout(dir: &Path, context: &Context, fs: &impl LayoutFs) -> io::Res
 	let mut hidden: HashSet<PathBuf> = HashSet::new();
 
 	if !dirs.is_empty() && !files.is_empty() {
-		// Only a file named after a sibling folder can pair with it; the
-		// prefix test keeps the rule resolution off every other file
+		// Resolve once per file and look up the projected name directly.
+		// Testing every directory prefix first was quadratic in mixed folders.
 		let dir_names: HashSet<&str> = dirs.iter().map(|dir| dir.get_name()).collect();
 		let mut flats: BTreeMap<String, Vec<(usize, &PathBuf)>> = BTreeMap::new();
 
 		for file in &files {
-			let name = file.get_name();
-
-			// An instance name is always a prefix of its file name (the
-			// suffix or extension stripped)
-			if !dir_names.iter().any(|dir| name.starts_with(dir)) {
-				continue;
-			}
-
 			if let Some((rule, instance)) = flat_name(file, context) {
 				if dir_names.contains(instance.as_str()) {
 					flats.entry(instance).or_default().push((rule, file));

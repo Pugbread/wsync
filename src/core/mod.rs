@@ -138,7 +138,7 @@ impl Core {
 		let tree = self.tree();
 
 		fn walk(children: &[Ref], tree: &Tree) -> Vec<Snapshot> {
-			let mut snapshot_children = Vec::new();
+			let mut snapshot_children = Vec::with_capacity(children.len());
 
 			for child in children {
 				let meta = tree.get_meta(*child).unwrap();
@@ -173,7 +173,7 @@ impl Core {
 				.with_properties(root.properties.clone())
 				.with_children(walk(root.children(), &tree))
 				.with_meta(meta.clone())
-				.as_new(root.parent()),
+				.into_added(root.parent()),
 		)
 	}
 

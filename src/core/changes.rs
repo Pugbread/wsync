@@ -20,15 +20,7 @@ impl Changes {
 	}
 
 	pub fn add(&mut self, snapshot: Snapshot, parent: Ref) {
-		self.additions.push(AddedSnapshot {
-			id: snapshot.id,
-			parent,
-			name: snapshot.name,
-			class: snapshot.class,
-			properties: snapshot.properties,
-			children: snapshot.children,
-			meta: snapshot.meta,
-		});
+		self.additions.push(snapshot.into_added(parent));
 	}
 
 	pub fn update(&mut self, modified_snapshot: UpdatedSnapshot) {

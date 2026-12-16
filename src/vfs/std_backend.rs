@@ -10,17 +10,23 @@ use super::{debouncer::VfsDebouncer, VfsBackend, VfsEvent};
 use crate::config::Config;
 
 pub struct StdBackend {
-	watching: bool,
-	debouncer: VfsDebouncer,
+	debouncer: Option<VfsDebouncer>,
 	watched_paths: Vec<PathBuf>,
 }
 
 impl StdBackend {
 	pub fn new(watch: bool) -> Self {
 		Self {
-			watching: watch,
-			debouncer: VfsDebouncer::new(),
+			// One-shot builds and staging trees need no OS watcher,
+			// debouncer thread, release thread, or self-write history.
+			debouncer: watch.then(VfsDebouncer::new),
 			watched_paths: Vec::new(),
+		}
+	}
+
+	fn note_self_write(&self, path: &Path) {
+		if let Some(debouncer) = &self.debouncer {
+			debouncer.note_self_write(path);
 		}
 	}
 }
@@ -54,23 +60,23 @@ impl VfsBackend for StdBackend {
 	// it causes is dropped as an echo instead of being synced back
 
 	fn write(&mut self, path: &Path, contents: &[u8]) -> Result<()> {
-		self.debouncer.note_self_write(path);
+		self.note_self_write(path);
 		fs::write(path, contents)
 	}
 
 	fn create_dir(&mut self, path: &Path) -> Result<()> {
-		self.debouncer.note_self_write(path);
+		self.note_self_write(path);
 		fs::create_dir_all(path)
 	}
 
 	fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
-		self.debouncer.note_self_write(from);
-		self.debouncer.note_self_write(to);
+		self.note_self_write(from);
+		self.note_self_write(to);
 		fs::rename(from, to)
 	}
 
 	fn remove(&mut self, path: &Path) -> Result<()> {
-		self.debouncer.note_self_write(path);
+		self.note_self_write(path);
 		self.unwatch(path)?;
 
 		if Config::new().move_to_bin {
@@ -95,30 +101,30 @@ impl VfsBackend for StdBackend {
 	}
 
 	fn watch(&mut self, path: &Path, recursive: bool) -> Result<()> {
-		let path = path.to_owned();
+		let Some(debouncer) = &mut self.debouncer else {
+			return Ok(());
+		};
 
-		if !self.watching || self.watched_paths.iter().any(|p| path.starts_with(p)) {
+		if self.watched_paths.iter().any(|p| path.starts_with(p)) {
 			return Ok(());
 		}
 
-		self.debouncer.watch(&path, recursive)?;
-		self.watched_paths.push(path);
+		debouncer.watch(path, recursive)?;
+		self.watched_paths.push(path.to_owned());
 
 		Ok(())
 	}
 
 	fn unwatch(&mut self, path: &Path) -> Result<()> {
-		if !self.watching {
+		let Some(debouncer) = &mut self.debouncer else {
 			return Ok(());
-		}
-
-		let path = path.to_owned();
+		};
 
 		self.watched_paths.retain(|p| {
-			let unwatch = p.starts_with(&path);
+			let unwatch = p.starts_with(path);
 
 			if unwatch {
-				self.debouncer.unwatch(p).ok();
+				debouncer.unwatch(p).ok();
 			}
 
 			!unwatch
@@ -128,26 +134,32 @@ impl VfsBackend for StdBackend {
 	}
 
 	fn pause(&mut self) {
-		self.debouncer.pause()
+		if let Some(debouncer) = &mut self.debouncer {
+			debouncer.pause();
+		}
 	}
 
 	fn resume(&mut self) {
-		self.debouncer.resume()
+		if let Some(debouncer) = &mut self.debouncer {
+			debouncer.resume();
+		}
 	}
 
 	fn receiver(&self) -> Receiver<VfsEvent> {
-		self.debouncer.receiver()
+		self.debouncer
+			.as_ref()
+			.map_or_else(crossbeam_channel::never, VfsDebouncer::receiver)
 	}
 
 	fn last_flush(&self) -> Option<Instant> {
-		self.debouncer.last_flush()
+		self.debouncer.as_ref().and_then(VfsDebouncer::last_flush)
 	}
 
 	fn suppressed_events(&self) -> u64 {
-		self.debouncer.suppressed()
+		self.debouncer.as_ref().map_or(0, VfsDebouncer::suppressed)
 	}
 
 	fn held_events(&self) -> usize {
-		self.debouncer.held()
+		self.debouncer.as_ref().map_or(0, VfsDebouncer::held)
 	}
 }

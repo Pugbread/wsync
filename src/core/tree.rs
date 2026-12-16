@@ -141,25 +141,14 @@ impl Tree {
 		let old_meta = self.id_to_meta.remove(&id);
 
 		if let Some(old_meta) = &old_meta {
-			let removed: Vec<&Path> = old_meta
-				.source
-				.paths()
-				.into_iter()
-				.filter(|&path| !meta.source.paths().contains(&path))
-				.collect();
+			let old = old_meta.source.paths();
+			let new = meta.source.paths();
 
-			let added: Vec<&Path> = meta
-				.source
-				.paths()
-				.into_iter()
-				.filter(|&path| !old_meta.source.paths().contains(&path))
-				.collect();
-
-			for path in removed {
+			for path in old.iter().filter(|path| !new.contains(path)) {
 				Self::unmap_path(&mut self.path_to_ids, path, id);
 			}
 
-			for path in added {
+			for path in new.into_iter().filter(|path| !old.contains(path)) {
 				self.path_to_ids.insert(path.to_owned(), id);
 			}
 		}

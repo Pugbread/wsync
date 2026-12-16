@@ -504,17 +504,16 @@ fn snapshot_path(path: &Path, context: &Context, vfs: &Vfs, redirect: bool) -> R
 /// Snapshot of an entry `layout::read_layout` returned as a child: already
 /// known to be projected, not an init file and not shadowed
 fn snapshot_child(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
-	if !vfs.exists(path) {
-		vfs.unwatch(path)?;
-		return Ok(None);
-	}
-
 	let _frame = SnapshotFrame::enter(path, || format!("snapshotting {}", path.display()))?;
 
+	// The file check already proves existence on the most common path.
 	if vfs.is_file(path) {
 		new_snapshot_file(path, context, vfs)
-	} else {
+	} else if vfs.exists(path) {
 		snapshot_dir(path, context, vfs)
+	} else {
+		vfs.unwatch(path)?;
+		Ok(None)
 	}
 }
 
@@ -554,7 +553,7 @@ fn new_snapshot_file(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option
 			return Ok(None);
 		}
 
-		if let Some(instance_data) = get_instance_data(&name, Some(&snapshot.class), path, context, vfs)? {
+		if let Some(instance_data) = get_instance_data(&name, Some(&snapshot.class), path, false, context, vfs)? {
 			snapshot.apply_data(instance_data);
 		}
 
@@ -615,7 +614,7 @@ fn snapshot_init(
 		return Ok(None);
 	}
 
-	if let Some(instance_data) = get_instance_data(name, Some(&snapshot.class), dir, context, vfs)? {
+	if let Some(instance_data) = get_instance_data(name, Some(&snapshot.class), dir, true, context, vfs)? {
 		snapshot.apply_data(instance_data);
 	}
 
@@ -653,7 +652,7 @@ fn new_snapshot_dir(path: &Path, layout: &layout::DirLayout, context: &Context, 
 
 	// A data sidecar still wins: it is the explicit statement of what the
 	// instance is, and this inference is only a default
-	if let Some(instance_data) = get_instance_data(&snapshot.name, Some(&snapshot.class), path, context, vfs)? {
+	if let Some(instance_data) = get_instance_data(&snapshot.name, Some(&snapshot.class), path, true, context, vfs)? {
 		snapshot.apply_data(instance_data);
 	}
 
@@ -664,6 +663,7 @@ fn get_instance_data(
 	name: &str,
 	class: Option<&str>,
 	path: &Path,
+	is_dir: bool,
 	context: &Context,
 	vfs: &Vfs,
 ) -> Result<Option<DataSnapshot>> {
@@ -671,7 +671,7 @@ fn get_instance_data(
 	// state a suffix cannot encode (attributes, tags, RunContext.Plugin), or
 	// those instances re-flag the connect-time review forever
 	for sync_rule in context.sync_rules_of_type(&Middleware::InstanceData, false) {
-		if let Some(data_path) = sync_rule.locate(path, name, vfs.is_dir(path)) {
+		if let Some(data_path) = sync_rule.locate(path, name, is_dir) {
 			if vfs.exists(&data_path) {
 				let data = data::read_data(&data_path, class, vfs).with_desc(|| {
 					format!(

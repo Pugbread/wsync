@@ -1,4 +1,4 @@
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use log::{debug, trace, warn};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, FileIdMap};
@@ -75,6 +75,7 @@ pub struct VfsDebouncer {
 	receiver: Receiver<VfsEvent>,
 	suppressed: Arc<AtomicU64>,
 	held: Arc<Mutex<Held>>,
+	wake: Sender<()>,
 }
 
 impl VfsDebouncer {
@@ -86,6 +87,10 @@ impl VfsDebouncer {
 		let suppressed = Arc::new(AtomicU64::new(0));
 		let held = Arc::new(Mutex::new(Held::default()));
 		let local_held = held.clone();
+		// One pending wake covers the entire batch. The last sender goes
+		// away with the watcher, so a dropped VFS leaves no polling thread.
+		let (wake, work) = crossbeam_channel::bounded(1);
+		let event_wake = wake.clone();
 
 		#[cfg(target_os = "linux")]
 		let mut context = DebounceContext {
@@ -129,7 +134,10 @@ impl VfsDebouncer {
 
 				if let Some(translated) = translated {
 					match held.as_mut() {
-						Some(held) => held.events.push(translated),
+						Some(held) => {
+							held.events.push(translated);
+							event_wake.try_send(()).ok();
+						}
 						None => {
 							sender.send(translated).ok();
 						}
@@ -150,43 +158,52 @@ impl VfsDebouncer {
 
 			thread::Builder::new()
 				.name("vfs-held".into())
-				.spawn(move || loop {
-					thread::sleep(HELD_POLL);
-
-					let (is_paused, timestamp) = *pause_state.read().unwrap();
-
-					if is_paused || timestamp.elapsed() < SYNCBACK_DEBOUNCE_TIME {
-						continue;
-					}
-
-					let mut held = held.lock().unwrap();
-
-					held.self_writes
-						.retain(|_, written| written.elapsed() < SELF_WRITE_MEMORY);
-
-					if held.events.is_empty() {
-						continue;
-					}
-
-					let events = std::mem::take(&mut held.events);
-					let mut released = 0;
-					let mut echoes = 0;
-
-					for event in events {
-						if held.is_echo(event.path()) {
-							echoes += 1;
-						} else {
-							released += 1;
-							sender.send(event).ok();
+				.spawn(move || {
+					let mut timeout = None;
+					loop {
+						match timeout {
+							Some(wait) => {
+								if work.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+									break;
+								}
+							}
+							None if work.recv().is_err() => break,
+							None => {}
 						}
-					}
 
-					suppressed.fetch_add(echoes, Ordering::Relaxed);
+						let (is_paused, timestamp) = *pause_state.read().unwrap();
+						let mut held = held.lock().unwrap();
+						if is_paused || timestamp.elapsed() < SYNCBACK_DEBOUNCE_TIME {
+							timeout = Some(HELD_POLL);
+							continue;
+						}
 
-					if released > 0 {
-						debug!(
-							"Released {released} file event(s) held during a sync write ({echoes} echo(es) dropped)"
-						);
+						held.self_writes
+							.retain(|_, written| written.elapsed() < SELF_WRITE_MEMORY);
+						timeout = (!held.self_writes.is_empty()).then_some(SELF_WRITE_MEMORY);
+
+						if held.events.is_empty() {
+							continue;
+						}
+
+						let events = std::mem::take(&mut held.events);
+						let mut released = 0;
+						let mut echoes = 0;
+
+						for event in events {
+							if held.is_echo(event.path()) {
+								echoes += 1;
+							} else {
+								released += 1;
+								sender.send(event).ok();
+							}
+						}
+
+						suppressed.fetch_add(echoes, Ordering::Relaxed);
+
+						if released > 0 {
+							debug!("Released {released} held file event(s), dropped {echoes} echo(es)");
+						}
 					}
 				})
 				.expect("failed to spawn the held-event thread");
@@ -200,6 +217,7 @@ impl VfsDebouncer {
 			receiver,
 			suppressed,
 			held,
+			wake,
 		}
 	}
 
@@ -258,11 +276,11 @@ impl VfsDebouncer {
 	/// Records a path the processor itself is writing, so the event it causes
 	/// is recognized as an echo when held events are released
 	pub fn note_self_write(&self, path: &Path) {
-		self.held
-			.lock()
-			.unwrap()
-			.self_writes
-			.insert(path.to_owned(), Instant::now());
+		let mut held = self.held.lock().unwrap();
+		if held.self_writes.is_empty() {
+			self.wake.try_send(()).ok();
+		}
+		held.self_writes.insert(path.to_owned(), Instant::now());
 	}
 }
 

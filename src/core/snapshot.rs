@@ -143,14 +143,18 @@ impl Snapshot {
 	// Miscellaneous
 
 	pub fn as_new(&self, parent: Ref) -> AddedSnapshot {
+		self.clone().into_added(parent)
+	}
+
+	pub fn into_added(self, parent: Ref) -> AddedSnapshot {
 		AddedSnapshot {
 			id: self.id,
-			meta: self.meta.clone(),
+			meta: self.meta,
 			parent,
-			name: self.name.clone(),
+			name: self.name,
 			class: self.class,
-			properties: self.properties.clone(),
-			children: self.children.clone(),
+			properties: self.properties,
+			children: self.children,
 		}
 	}
 }

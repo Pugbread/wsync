@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use log::{error, trace};
 use rbx_dom_weak::types::Ref;
@@ -100,28 +100,28 @@ fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes,
 		None
 	};
 
-	let instance = tree.get_instance_mut(id).unwrap();
+	// A mutable borrow advances the generation used by the sync-base
+	// writer. Watcher echoes and unchanged rescans must stay read-only.
+	let instance = tree.get_instance(id).unwrap();
+	let name_changed = snapshot.name != instance.name;
+	let class_changed = snapshot.class != instance.class;
+	let properties_changed = snapshot.properties != instance.properties;
 
-	updated_snapshot.name = if snapshot.name != instance.name {
-		instance.name.clone_from(&snapshot.name);
-		Some(snapshot.name)
-	} else {
-		None
-	};
-
-	updated_snapshot.class = if snapshot.class != instance.class {
-		instance.class.clone_from(&snapshot.class);
-		Some(snapshot.class)
-	} else {
-		None
-	};
-
-	updated_snapshot.properties = if snapshot.properties != instance.properties {
-		instance.properties.clone_from(&snapshot.properties);
-		Some(snapshot.properties)
-	} else {
-		None
-	};
+	if name_changed || class_changed || properties_changed {
+		let instance = tree.get_instance_mut(id).unwrap();
+		if name_changed {
+			instance.name.clone_from(&snapshot.name);
+			updated_snapshot.name = Some(snapshot.name);
+		}
+		if class_changed {
+			instance.class = snapshot.class;
+			updated_snapshot.class = Some(snapshot.class);
+		}
+		if properties_changed {
+			instance.properties.clone_from(&snapshot.properties);
+			updated_snapshot.properties = Some(snapshot.properties);
+		}
+	}
 
 	if !updated_snapshot.is_empty() {
 		// Track `lines_synced` stat
@@ -133,40 +133,9 @@ fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes,
 		changes.update(updated_snapshot);
 	}
 
-	let mut hydrated = vec![false; snapshot.children.len()];
-	let mut unpaired = Vec::new();
-
-	// Pair instances by name and class
-	#[allow(clippy::unnecessary_to_owned)]
-	for child_id in instance.children().to_owned() {
-		let instance = tree.get_instance(child_id).unwrap();
-
-		if let Some(index) = pair_child(&snapshot.children, &hydrated, &instance.name, Some(&instance.class)) {
-			hydrated[index] = true;
-			snapshot.children[index].set_id(child_id);
-		} else {
-			unpaired.push(child_id);
-		}
-	}
-
-	// A child left without a partner that has a same-named snapshot left over
-	// is one instance that changed class — a directory gaining or losing its
-	// `init.luau`, a script renamed to another suffix — not a removal and an
-	// unrelated addition. Pairing them keeps the ref, so the change reaches
-	// Studio as one class-change update the plugin swaps in place, children
-	// and all; a removal/addition pair instead replaces the subtree, and
-	// leaves a duplicate beside it whenever the removal does not land. Only
-	// what is still unpaired now is really gone
-	for child_id in unpaired {
-		let name = &tree.get_instance(child_id).unwrap().name;
-
-		if let Some(index) = pair_child(&snapshot.children, &hydrated, name, None) {
-			hydrated[index] = true;
-			snapshot.children[index].set_id(child_id);
-		} else {
-			tree.remove_instance(child_id);
-			changes.remove(child_id);
-		}
+	for removed in pair_children(tree, id, &mut snapshot.children) {
+		tree.remove_instance(removed);
+		changes.remove(removed);
 	}
 
 	// Process child changes and find new children
@@ -187,12 +156,69 @@ fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes,
 	}
 }
 
-/// The first snapshot child not yet paired that has this name — and this
-/// class, when one is given
-fn pair_child(children: &[Snapshot], hydrated: &[bool], name: &str, class: Option<&str>) -> Option<usize> {
-	children.iter().enumerate().position(|(index, child)| {
-		!hydrated[index] && child.name == name && class.is_none_or(|class| child.class == class)
-	})
+/// Keep refs in sibling order, matching exact (name, class) pairs before
+/// considering class changes. An unchanged directory needs no index at all.
+fn pair_children(tree: &Tree, parent: Ref, children: &mut [Snapshot]) -> Vec<Ref> {
+	let previous = tree.get_instance(parent).unwrap().children();
+	if previous.len() == children.len()
+		&& previous.iter().zip(children.iter()).all(|(&id, child)| {
+			let old = tree.get_instance(id).unwrap();
+			old.name == child.name && old.class == child.class
+		}) {
+		for (&id, child) in previous.iter().zip(children) {
+			child.set_id(id);
+		}
+		return Vec::new();
+	}
+
+	// Index in reverse so pop() always takes the first remaining sibling,
+	// including duplicate names. Borrow the names until both passes finish.
+	let mut exact = HashMap::with_capacity(children.len());
+	for (index, child) in children.iter().enumerate().rev() {
+		exact
+			.entry((child.name.as_str(), child.class))
+			.or_insert_with(Vec::new)
+			.push(index);
+	}
+	let mut matched = vec![Ref::none(); children.len()];
+	let mut unpaired = Vec::new();
+	for &id in previous {
+		let old = tree.get_instance(id).unwrap();
+		if let Some(index) = exact.get_mut(&(old.name.as_str(), old.class)).and_then(Vec::pop) {
+			matched[index] = id;
+		} else {
+			unpaired.push(id);
+		}
+	}
+
+	// A folder gaining init.luau or a renamed script suffix keeps its ref.
+	if !unpaired.is_empty() {
+		let mut remaining = HashMap::new();
+		for (index, child) in children.iter().enumerate().rev() {
+			if matched[index].is_none() {
+				remaining
+					.entry(child.name.as_str())
+					.or_insert_with(Vec::new)
+					.push(index);
+			}
+		}
+		unpaired.retain(|&id| {
+			let name = tree.get_instance(id).unwrap().name.as_str();
+			if let Some(index) = remaining.get_mut(name).and_then(Vec::pop) {
+				matched[index] = id;
+				false
+			} else {
+				true
+			}
+		});
+	}
+
+	for (child, id) in children.iter_mut().zip(matched) {
+		if id.is_some() {
+			child.set_id(id);
+		}
+	}
+	unpaired
 }
 
 /// The instance whose source is gone may not be gone at all. A rename that
@@ -249,7 +275,11 @@ fn find_class_change(path: &Path, name: &str, context: &Context, tree: &Tree, vf
 }
 
 fn insert_children(snapshot: &mut Snapshot, parent: Ref, tree: &mut Tree) {
+	// The tree takes only this node. Cloning the descendants here used
+	// to copy every script once for each ancestor in a new subtree.
+	let children = std::mem::take(&mut snapshot.children);
 	let id = tree.insert_instance(snapshot.clone(), parent);
+	snapshot.children = children;
 
 	snapshot.set_id(id);
 
@@ -369,6 +399,37 @@ mod tests {
 				.filter(|child| self.tree.get_instance(**child).unwrap().name == name)
 				.count()
 		}
+	}
+
+	#[test]
+	fn unchanged_rescans_leave_the_sync_base_clean() {
+		let mut fixture = Fixture::new(&[("A.luau", "return 1"), ("Nested/B.luau", "return 2")]);
+		let generation = fixture.tree.generation();
+		let service = fixture.service();
+		assert!(process_changes(service, &mut fixture.tree, &fixture.vfs)
+			.unwrap()
+			.is_empty());
+		assert_eq!(fixture.tree.generation(), generation);
+
+		fs::write(fixture.path("Nested/B.luau"), "return 3").unwrap();
+		let changes = process_changes(service, &mut fixture.tree, &fixture.vfs).unwrap();
+		assert_eq!(changes.updates.len(), 1);
+		assert!(fixture.tree.generation() > generation);
+	}
+
+	#[test]
+	fn duplicate_names_keep_exact_matches_before_class_changes() {
+		let item = |class: &str| Snapshot::new().with_name("X").with_class(class);
+		let tree = Tree::new(Snapshot::new().with_children(vec![
+			item("Folder"),
+			item("Script"),
+			item("Script"),
+			item("LocalScript"),
+		]));
+		let old = tree.root().children();
+		let mut next = [item("Script"), item("ModuleScript"), item("Script")];
+		assert_eq!(pair_children(&tree, tree.root_ref(), &mut next), vec![old[3]]);
+		assert_eq!(next.map(|child| child.id), [old[1], old[0], old[2]]);
 	}
 
 	/// Exactly one update — a class change to `class` on `id` — and nothing else
