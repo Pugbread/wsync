@@ -135,8 +135,11 @@ impl Core {
 
 	/// Create snapshot of the tree or a subtree
 	pub fn snapshot(&self, instance: Ref) -> Option<AddedSnapshot> {
-		let tree = self.tree();
+		Self::snapshot_from(&self.tree(), instance)
+	}
 
+	/// Use the same tree guard for a version check and the actual snapshot.
+	pub(crate) fn snapshot_from(tree: &Tree, instance: Ref) -> Option<AddedSnapshot> {
 		fn walk(children: &[Ref], tree: &Tree) -> Vec<Snapshot> {
 			let mut snapshot_children = Vec::with_capacity(children.len());
 
@@ -171,7 +174,7 @@ impl Core {
 				.with_name(&root.name)
 				.with_class(&root.class)
 				.with_properties(root.properties.clone())
-				.with_children(walk(root.children(), &tree))
+				.with_children(walk(root.children(), tree))
 				.with_meta(meta.clone())
 				.into_added(root.parent()),
 		)

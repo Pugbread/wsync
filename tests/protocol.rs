@@ -586,3 +586,89 @@ async fn stopping_daemon_notifies_ws_clients_with_typed_shutdown() {
 
 	assert!(daemon.wait_for_exit(Duration::from_secs(10)));
 }
+
+#[tokio::test]
+#[ignore = "loopback snapshot payload and HTTP round trip on a disposable 8 MiB project"]
+async fn measure_snapshot_reads() {
+	let dir = common::scratch_project();
+	let folder = dir.path().join("src");
+	let text = "a".repeat(8192);
+	for i in 0..1024 {
+		fs::write(folder.join(format!("Mod{i}.luau")), format!("-- {text}\nreturn {i}\n")).unwrap();
+	}
+	let daemon = common::start_daemon_in(dir);
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	for route in ["/snapshot", "/snapshot?pairing=true"] {
+		let mut times = Vec::new();
+		let mut length = None;
+		for _ in 0..12 {
+			let start = std::time::Instant::now();
+			let response = client.get(daemon.http(route)).send().await.unwrap();
+			assert_eq!(response.status(), 200);
+			let body = response.bytes().await.unwrap();
+			times.push(start.elapsed());
+			assert_eq!(*length.get_or_insert(body.len()), body.len());
+			assert!(body.windows(9).any(|part| part == b"\"Mod1023\""));
+		}
+		let cold = times.remove(0);
+		times.sort_unstable();
+		eprintln!(
+			"{route}: {} bytes, first {cold:?}, warm median {:?}",
+			length.unwrap(),
+			times[5]
+		);
+	}
+}
+
+#[tokio::test]
+async fn snapshot_pairing_matches_full_identity_and_cached_exports_follow_edits() {
+	fn identities(mut full: Value) -> Value {
+		let mut stack = vec![&mut full];
+		while let Some(node) = stack.pop() {
+			assert!(node.as_object_mut().unwrap().remove("properties").is_some());
+			stack.extend(node["children"].as_array_mut().unwrap().iter_mut());
+		}
+		full
+	}
+
+	let daemon = start_daemon(None);
+	let first = common::snapshot_json(&daemon).await;
+	let root = "/snapshot?ref=00000000000000000000000000000000";
+	let (_, repeated) = common::get_json(&daemon, root).await;
+	assert_eq!(first, repeated);
+	let (_, pairing) = common::get_json(&daemon, &format!("{root}&pairing=true")).await;
+	assert_eq!(pairing, identities(first.clone()));
+	let script = &first["children"][0]["children"][0];
+	assert_eq!(script["properties"]["Source"]["String"], "return \"hello\"\n");
+	let id = script["id"].as_str().unwrap();
+	let route = format!("/snapshot?ref={id}");
+	let (_, subtree) = common::get_json(&daemon, &route).await;
+	let (_, small) = common::get_json(&daemon, &format!("{route}&pairing=true")).await;
+	assert_eq!(small, identities(subtree));
+	assert_eq!(small["parent"], first["children"][0]["id"]);
+	assert_eq!(common::snapshot_json(&daemon).await, first);
+	let (status, _) = common::get_json(&daemon, "/snapshot?ref=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&pairing=true").await;
+	assert_eq!(status, 404);
+
+	let (mut socket, _) = connect_client(&daemon, "plugin", "snapshot-invalidation").await;
+	fs::write(daemon.src_dir().join("Hello.luau"), "return 1234\n").unwrap();
+	wait_for_frame(&mut socket, Duration::from_secs(10), |frame| frame["type"] == "sync")
+		.await
+		.unwrap();
+	let after = common::snapshot_json(&daemon).await;
+	assert_eq!(
+		after["children"][0]["children"][0]["properties"]["Source"]["String"],
+		"return 1234\n"
+	);
+	assert_eq!(common::snapshot_json(&daemon).await, after);
+	assert_eq!(identities(after), pairing);
+
+	fs::write(daemon.src_dir().join("New.luau"), "return 'new'\n").unwrap();
+	wait_for_frame(&mut socket, Duration::from_secs(10), |frame| frame["type"] == "sync")
+		.await
+		.unwrap();
+	let expanded = common::snapshot_json(&daemon).await;
+	assert_eq!(expanded["children"][0]["children"].as_array().unwrap().len(), 2);
+	let (_, expanded_pairing) = common::get_json(&daemon, "/snapshot?pairing=true").await;
+	assert_eq!(expanded_pairing, identities(expanded));
+}

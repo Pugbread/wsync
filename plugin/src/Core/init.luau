@@ -172,7 +172,8 @@ function Core:run(): Promise.Promise
 
 		Log.trace("Getting initial snapshot..")
 
-		local snapshot = transport:getSnapshot():expect()
+		-- Without a diff, hydration only needs the identity tree.
+		local snapshot = transport:getSnapshot(nil, initialSyncPriority == "None"):expect()
 
 		Log.trace("Initializing processor..")
 
@@ -641,7 +642,7 @@ end
 --- sync frame creates them.
 function Core:__rehydrate()
 	return Promise.new(function(resolve, reject)
-		local ok, snapshot = self.transport:getSnapshot():await()
+		local ok, snapshot = self.transport:getSnapshot(nil, true):await()
 
 		if not ok then
 			Log.warn("Connect: could not re-read the daemon tree after the connect apply:", snapshot)

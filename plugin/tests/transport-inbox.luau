@@ -127,6 +127,50 @@ local function new()
 	return WebSocket.new("fake", 10, false)
 end
 local transport = new()
+local Http = require(ref("Http"))
+local Hex = require(ref("Hex"))
+local requestedUrl
+local withSource = false
+function Http.getJson(url)
+	requestedUrl = url
+	return {
+		andThen = function(_, handle)
+			return handle({
+				decode = function()
+					local properties = if withSource then { Source = { String = "return 1" } } else nil
+					return {
+						id = string.rep("a", 32),
+						parent = Hex.ZERO,
+						class = "DataModel",
+						name = "Game",
+						children = {
+							{
+								id = string.rep("b", 32),
+								name = "Module",
+								class = "ModuleScript",
+								meta = { keepUnknowns = true },
+								properties = properties,
+							},
+						},
+					}
+				end,
+			})
+		end,
+	}
+end
+local pairing = transport:getSnapshot(nil, true)
+assert(requestedUrl == transport:getHttpUrl("snapshot?ref=" .. Hex.ZERO .. "&pairing=true"))
+assert(Hex.encode(pairing.id) == string.rep("a", 32) and Hex.encode(pairing.parent) == Hex.ZERO)
+assert(pairing.children[1].meta.keepUnknowns and next(pairing.children[1].properties) == nil)
+assert(Hex.encode(pairing.children[1].id) == string.rep("b", 32))
+withSource = true
+local full = transport:getSnapshot()
+assert(requestedUrl == transport:getHttpUrl("snapshot?ref=" .. Hex.ZERO))
+assert(full.children[1].properties.Source.String == "return 1")
+assert(transport:getSnapshot(nil, true).children[1].properties.Source.String == "return 1") -- older daemon
+transport:getSnapshot(pairing.id)
+assert(requestedUrl == transport:getHttpUrl("snapshot?ref=" .. string.rep("a", 32)))
+
 local connected = transport:__connect()
 assert(connected.ok == nil and socket.frame == nil)
 socket.Opened:Fire()

@@ -50,9 +50,11 @@ local function decodeSnapshot(pod: { [string]: any }): Types.Snapshot?
 		return nil
 	end
 
-	local children = {}
+	-- The decoder owns this fresh JSON array. Reuse its storage for
+	-- converted children instead of growing another array at every node.
+	local children = pod.children or {}
 
-	for index, child in pod.children or {} do
+	for index, child in children do
 		local decoded = decodeSnapshot(child)
 
 		if not decoded then
@@ -317,11 +319,15 @@ end
 
 --- Interface: fetch a full or subtree snapshot. Protocol v1 serves snapshots
 --- over HTTP (`GET /snapshot?ref=<hex>`, JSON — Design §5.2), not the socket.
-function WebSocket:getSnapshot(instance: Types.Ref?): Promise.TypedPromise<Types.AddedSnapshot>
+--- Old daemons ignore the optional query and still return a complete tree.
+function WebSocket:getSnapshot(instance: Types.Ref?, pairingOnly: boolean?): Promise.TypedPromise<Types.AddedSnapshot>
 	Log.trace("Client request: snapshot")
 
 	local ref = instance and Hex.encode(instance) or Hex.ZERO
 	local url = self:getHttpUrl(`snapshot?ref={ref}`)
+	if pairingOnly then
+		url ..= "&pairing=true"
+	end
 
 	return Http.getJson(url):andThen(function(response)
 		local snapshot = decodeSnapshot(response:decode())
@@ -623,11 +629,7 @@ function WebSocket:__handleRequest(frame: { [string]: any })
 		return
 	end
 
-	if
-		frame.op == "transaction_begin"
-		or frame.op == "transaction_finish"
-		or frame.op == "sync_barrier"
-	then
+	if frame.op == "transaction_begin" or frame.op == "transaction_finish" or frame.op == "sync_barrier" then
 		self:__enqueue({ DispatchRequest = frame } :: any)
 		return
 	end
@@ -818,7 +820,14 @@ function WebSocket:__connect(): Promise.Promise
 
 		local helloDeadline = os.clock() + HANDSHAKE_TIMEOUT
 
-		while not helloFrame and not closed and self.__client == client and not self.__fatalError and self.__alive and os.clock() < helloDeadline do
+		while
+			not helloFrame
+			and not closed
+			and self.__client == client
+			and not self.__fatalError
+			and self.__alive
+			and os.clock() < helloDeadline
+		do
 			Inbox.wait(self.__queue, helloDeadline)
 		end
 

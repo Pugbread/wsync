@@ -147,6 +147,7 @@ pub struct AppState {
 	divergence: Arc<divergence::Divergence>,
 	backlog: Arc<backlog::BacklogStore>,
 	sync_base: Arc<sync_base::SyncBase>,
+	snapshot_cache: Arc<snapshot_json::RootCache>,
 	crash_guard: Arc<crash_guard::CrashGuard>,
 	audit: Arc<audit::WritesLog>,
 }
@@ -259,6 +260,7 @@ impl Server {
 			// What both sides last agreed on, so a connect after a restart can
 			// tell which side moved (the three-way connect)
 			sync_base: Arc::new(sync_base::SyncBase::load(&workspace_dir)),
+			snapshot_cache: Arc::default(),
 			// A daemon that died applying a connect leaves a marker behind;
 			// finding one starts this boot in safe mode
 			crash_guard: Arc::new(crash_guard::CrashGuard::load(&workspace_dir, &self.identity.boot_id)),
