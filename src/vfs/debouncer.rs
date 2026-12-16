@@ -46,9 +46,6 @@ struct DebounceContext {
 	path: PathBuf,
 }
 
-/// How often held events are checked for release
-const HELD_POLL: Duration = Duration::from_millis(50);
-
 /// How long a path the processor wrote itself is remembered as a likely echo
 const SELF_WRITE_MEMORY: Duration = Duration::from_secs(10);
 
@@ -135,8 +132,10 @@ impl VfsDebouncer {
 				if let Some(translated) = translated {
 					match held.as_mut() {
 						Some(held) => {
+							if held.events.is_empty() {
+								event_wake.try_send(()).ok();
+							}
 							held.events.push(translated);
-							event_wake.try_send(()).ok();
 						}
 						None => {
 							sender.send(translated).ok();
@@ -161,22 +160,28 @@ impl VfsDebouncer {
 				.spawn(move || {
 					let mut timeout = None;
 					loop {
-						match timeout {
-							Some(wait) => {
-								if work.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
-									break;
-								}
-							}
-							None if work.recv().is_err() => break,
-							None => {}
+						let disconnected = match timeout {
+							Some(wait) => work.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected),
+							None => work.recv().is_err(),
+						};
+						if disconnected {
+							break;
 						}
 
-						let (is_paused, timestamp) = *pause_state.read().unwrap();
-						let mut held = held.lock().unwrap();
-						if is_paused || timestamp.elapsed() < SYNCBACK_DEBOUNCE_TIME {
-							timeout = Some(HELD_POLL);
+						// A pause has no fixed end. Resume always signals us, so
+						// there is no polling during a long write or while idle.
+						let state = pause_state.read().unwrap();
+						if state.0 {
+							timeout = None;
 							continue;
 						}
+						let remaining = SYNCBACK_DEBOUNCE_TIME.saturating_sub(state.1.elapsed());
+						if !remaining.is_zero() {
+							timeout = Some(remaining);
+							continue;
+						}
+						let mut held = held.lock().unwrap();
+						drop(state);
 
 						held.self_writes
 							.retain(|_, written| written.elapsed() < SELF_WRITE_MEMORY);
@@ -256,6 +261,7 @@ impl VfsDebouncer {
 
 	pub fn resume(&mut self) {
 		*self.pause_state.write().unwrap() = (false, Instant::now());
+		self.wake.try_send(()).ok();
 	}
 
 	pub fn receiver(&self) -> Receiver<VfsEvent> {
@@ -419,6 +425,40 @@ mod tests {
 		fn emit(&mut self, path: &str, kind: EventKind) {
 			self.0.handle_event(Ok(Event::new(kind).add_path(path.into())));
 		}
+	}
+
+	#[test]
+	fn held_events_follow_the_last_resume_and_filter_only_self_writes() {
+		let mut watcher = VfsDebouncer::new();
+		let events = watcher.receiver();
+		watcher.pause();
+		watcher.note_self_write(Path::new("src/generated"));
+		{
+			let mut held = watcher.held.lock().unwrap();
+			held.events.push(VfsEvent::Write("src/generated/a".into()));
+			held.events.push(VfsEvent::Write("src/generated-b".into()));
+		}
+		watcher.wake.try_send(()).ok();
+		assert!(events.recv_timeout(Duration::from_millis(30)).is_err());
+		watcher.resume();
+		watcher.pause();
+		// A timeout armed by the first resume may not leak the edit
+		// through a new write window.
+		assert_eq!(
+			events
+				.recv_timeout(SYNCBACK_DEBOUNCE_TIME + Duration::from_millis(30))
+				.unwrap_err(),
+			RecvTimeoutError::Timeout
+		);
+		assert_eq!(watcher.held(), 2);
+		let resumed = Instant::now();
+		watcher.resume();
+		let event = events.recv_timeout(Duration::from_secs(3)).unwrap();
+		assert!(resumed.elapsed() >= SYNCBACK_DEBOUNCE_TIME);
+		assert_eq!(event.path(), Path::new("src/generated-b"));
+		assert_eq!(watcher.held(), 0);
+		assert_eq!(watcher.suppressed(), 1);
+		assert!(events.is_empty());
 	}
 
 	#[test]
