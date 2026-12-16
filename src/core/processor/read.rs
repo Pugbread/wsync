@@ -15,15 +15,17 @@ use crate::{
 		tree::Tree,
 	},
 	ext::PathExt,
-	middleware::{new_snapshot, project::new_snapshot_node},
+	middleware::{layout, new_snapshot, project::new_snapshot_node},
 	stats, util,
 	vfs::Vfs,
 };
 
 /// Safe only while resolving an *untracked* child directly beneath a
-/// tracked directory. A newly created directory, a missing path, and a
-/// path under a new ancestor all need the normal recursive read.
-pub(super) fn unrelated_file(tree: &Tree, vfs: &Vfs, path: &Path, ancestor: &Path, ids: &[Ref]) -> bool {
+/// tracked directory. A newly created directory or an event under a new
+/// ancestor still needs the normal recursive read. A delete of an already
+/// absent, unprojectable name (an editor's temporary file after rename)
+/// cannot remove a tracked child, which would have its own path entry.
+pub(super) fn unrelated_file(tree: &Tree, vfs: &Vfs, path: &Path, ancestor: &Path, ids: &[Ref], deleted: bool) -> bool {
 	if path.parent() != Some(ancestor) || crate::middleware::layout::is_staging(path) {
 		return false;
 	}
@@ -40,7 +42,7 @@ pub(super) fn unrelated_file(tree: &Tree, vfs: &Vfs, path: &Path, ancestor: &Pat
 			.iter()
 			.any(|source| matches!(source, SourceEntry::Folder(dir) if dir == ancestor))
 			&& !meta.context.may_project_file(name)
-	}) && vfs.is_file(path)
+	}) && (vfs.is_file(path) || (deleted && !vfs.exists(path)))
 }
 
 /// Events already queued before a read can refer to the same tracked
@@ -52,16 +54,105 @@ pub(super) struct ReadBatch {
 	remaining: usize,
 	generation: u64,
 	clean: HashSet<Ref>,
+	/// Built only for a burst of new files in a wide directory.
+	siblings: Option<Siblings>,
+}
+
+struct Siblings {
+	parent: Ref,
+	generation: u64,
+	names: HashSet<String>,
 }
 
 impl ReadBatch {
 	pub(super) fn begin_event(&mut self, queued: usize) {
 		if self.remaining == 0 {
 			self.clean.clear();
+			self.siblings = None;
 			self.remaining = queued;
 		} else {
 			self.remaining -= 1;
 		}
+	}
+
+	/// A new direct script with a fresh name cannot affect its siblings.
+	/// Read it with the same scope, sidecar and shadowing rules as a normal
+	/// snapshot. Anything that could take over an existing ref or define the
+	/// folder itself falls back to the full sibling reconciliation.
+	pub(super) fn add_script(&mut self, path: &Path, ids: &[Ref], tree: &mut Tree, vfs: &Vfs) -> Option<Changes> {
+		let &[parent] = ids else { return None };
+		// Let a mass import share the folder diff and its packed frames.
+		// Avoid turning thousands of new files into individual sends.
+		if self.remaining >= crate::constants::WS_PLUGIN_QUEUE / 8
+			|| !matches!(path.extension()?.to_str()?, "lua" | "luau")
+			|| tree.get_ids(path).is_some()
+		{
+			return None;
+		}
+
+		let dir = path.parent()?;
+		let meta = tree.get_meta(parent)?;
+		if !meta.context.uses_builtin_rules()
+			|| !meta
+				.source
+				.relevant()
+				.iter()
+				.any(|entry| matches!(entry, SourceEntry::Folder(p) if p == dir))
+			|| matches!(meta.source.get(), SourceKind::Project(_, _, node, _) if !node.tree.is_empty())
+			|| layout::init_candidate(path, &meta.context).is_some()
+			|| !vfs.is_file(path)
+		{
+			return None;
+		}
+
+		let child = new_snapshot(path, &meta.context, vfs).ok()??;
+		if !util::is_script(&child.class)
+			|| !child.children.is_empty()
+			|| child.meta.original_name.is_some()
+			|| !matches!(child.meta.source.relevant().as_slice(), [SourceEntry::File(file)] if file == path)
+			|| vfs.is_dir(&dir.join(&child.name))
+		{
+			return None;
+		}
+
+		let children = tree.get_instance(parent)?.children();
+		if !self
+			.siblings
+			.as_ref()
+			.is_some_and(|index| index.parent == parent && index.generation == tree.generation())
+		{
+			self.siblings = None;
+			if self.remaining > 0 && children.len() >= 64 {
+				let mut names = HashSet::with_capacity(children.len());
+				for &id in children {
+					names.insert(tree.get_instance(id)?.name.to_ascii_lowercase());
+				}
+				self.siblings = Some(Siblings {
+					parent,
+					generation: tree.generation(),
+					names,
+				});
+			}
+		}
+
+		if let Some(index) = &mut self.siblings {
+			if !index.names.insert(child.name.to_ascii_lowercase()) {
+				return None;
+			}
+		} else {
+			for &id in children {
+				if tree.get_instance(id)?.name.eq_ignore_ascii_case(&child.name) {
+					return None;
+				}
+			}
+		}
+
+		let mut changes = Changes::new();
+		add_child(child, parent, &mut changes, tree);
+		if let Some(index) = &mut self.siblings {
+			index.generation = tree.generation();
+		}
+		Some(changes)
 	}
 
 	pub(super) fn read(
@@ -264,17 +355,15 @@ fn process_child_changes(
 		if child.id.is_some() {
 			process_child_changes(child.id, child, changes, tree, before);
 		} else {
-			let mut child = child;
-
-			insert_children(&mut child, id, tree);
-
-			// Track `lines_synced` stat
-			let loc = util::count_loc_from_properties(&child.properties);
-			stats::lines_synced(loc as u32);
-
-			changes.add(child, id);
+			add_child(child, id, changes, tree);
 		}
 	}
+}
+
+fn add_child(mut child: Snapshot, parent: Ref, changes: &mut Changes, tree: &mut Tree) {
+	insert_children(&mut child, parent, tree);
+	stats::lines_synced(util::count_loc_from_properties(&child.properties) as u32);
+	changes.add(child, parent);
 }
 
 /// Keep refs in sibling order, matching exact (name, class) pairs before
@@ -583,7 +672,16 @@ mod tests {
 	fn only_unmapped_regular_files_directly_in_known_folders_can_skip_a_scan() {
 		let fixture = Fixture::new(&[("A.luau", "return 1")]);
 		let ids = fixture.tree.get_ids(&fixture.src).unwrap();
-		let skip = |path: &str| unrelated_file(&fixture.tree, &fixture.vfs, &fixture.path(path), &fixture.src, ids);
+		let skip = |path: &str| {
+			unrelated_file(
+				&fixture.tree,
+				&fixture.vfs,
+				&fixture.path(path),
+				&fixture.src,
+				ids,
+				false,
+			)
+		};
 		for name in [
 			"edit.tmp",
 			"B.luau",
@@ -602,12 +700,106 @@ mod tests {
 		assert!(!skip("folder.tmp"));
 		assert!(!skip("folder.tmp/nested.tmp"));
 		assert!(!skip("gone.tmp"));
+		let deleted = |path: &str| {
+			unrelated_file(
+				&fixture.tree,
+				&fixture.vfs,
+				&fixture.path(path),
+				&fixture.src,
+				ids,
+				true,
+			)
+		};
+		assert!(deleted(".edit.tmp"));
+		assert!(!deleted("folder.tmp"));
+		assert!(!deleted("gone.meta.json"));
+		assert!(!deleted("gone.luau"));
+		assert!(!deleted("absent/.scratch.tmp"));
 
 		let mut project = Project::load(&fixture.src.parent().unwrap().join("default.project.json")).unwrap();
 		project
 			.sync_rules
 			.push(crate::core::meta::SyncRule::new(crate::middleware::Middleware::ModuleScript).with_pattern("*.tmp"));
 		assert!(Meta::from_project(&project).context.may_project_file("edit.tmp"));
+	}
+
+	#[test]
+	fn a_fresh_script_matches_the_full_projection_without_reading_its_siblings() {
+		let names = (0..80).map(|index| format!("Item{index}.luau")).collect::<Vec<_>>();
+		let files = names.iter().map(|name| (name.as_str(), "return 1")).collect::<Vec<_>>();
+		let mut fixture = Fixture::new(&files);
+		let parent = fixture.service();
+		let old = fixture.child("Item1");
+		let mut batch = ReadBatch::default();
+		for script in ["Alpha.luau", "New.Name.server.lua", "Other.client.luau"] {
+			let path = fixture.path(script);
+			fs::write(&path, "return 5").unwrap();
+			batch.begin_event(3);
+			let added = batch
+				.add_script(&path, &[parent], &mut fixture.tree, &fixture.vfs)
+				.unwrap();
+			assert_eq!(added.total(), 1);
+			let addition = &added.additions[0];
+			assert_eq!(addition.parent, parent);
+			assert_eq!(fixture.tree.get_ids(&path).unwrap(), &[addition.id]);
+			assert_eq!(fixture.child(&addition.name), addition.id);
+			assert!(batch
+				.add_script(&path, &[parent], &mut fixture.tree, &fixture.vfs)
+				.is_none());
+		}
+		assert_eq!(fixture.child("Item1"), old);
+		assert!(process_changes(parent, &mut fixture.tree, &fixture.vfs)
+			.unwrap()
+			.is_empty());
+
+		// A different mutation while a batch is open invalidates the name index.
+		fs::write(fixture.path("Later.luau"), "return 6").unwrap();
+		let later = fixture.event("Later.luau").additions[0].id;
+		let path = fixture.path("Later.server.luau");
+		fs::rename(fixture.path("Later.luau"), &path).unwrap();
+		assert!(batch
+			.add_script(&path, &[parent], &mut fixture.tree, &fixture.vfs)
+			.is_none());
+		assert_class_change(&fixture.event("Later.server.luau"), later, "Script");
+	}
+
+	#[test]
+	fn script_fast_path_leaves_ambiguous_or_indirect_events_for_reconciliation() {
+		let mut fixture = Fixture::new(&[("Taken.luau", "return 1"), ("Folder/Child.luau", "return 2")]);
+		let parent = fixture.service();
+		let mut batch = ReadBatch::default();
+		let generation = fixture.tree.generation();
+		fs::write(fixture.path("Extra.meta.json"), r#"{"originalName":"Alias"}"#).unwrap();
+		fs::create_dir(fixture.path("Fresh")).unwrap();
+		for file in [
+			"Taken.server.luau",
+			"TAKEN.client.lua",
+			"Folder.luau",
+			"Folder/Nested.luau",
+			"init.server.lua",
+			"Extra.luau",
+			"Other.json",
+			"Fresh.luau",
+		] {
+			let path = fixture.path(file);
+			fs::write(&path, "return 1").unwrap();
+			assert!(
+				batch
+					.add_script(&path, &[parent], &mut fixture.tree, &fixture.vfs)
+					.is_none(),
+				"{file}"
+			);
+		}
+		let path = fixture.path("New.luau");
+		fs::write(&path, "return 2").unwrap();
+		assert!(batch
+			.add_script(&path, &[parent, parent], &mut fixture.tree, &fixture.vfs)
+			.is_none());
+		batch.begin_event(crate::constants::WS_PLUGIN_QUEUE);
+		assert!(batch
+			.add_script(&path, &[parent], &mut fixture.tree, &fixture.vfs)
+			.is_none());
+		assert_eq!(fixture.tree.generation(), generation);
 	}
 
 	#[test]

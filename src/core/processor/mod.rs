@@ -207,9 +207,14 @@ impl Handler {
 				loop {
 					if let Some(ids) = tree.get_ids(current_path) {
 						if path != current_path
-							&& !matches!(event, VfsEvent::Delete(_))
-							&& read::unrelated_file(&tree, &self.vfs, path, current_path, ids)
-						{
+							&& read::unrelated_file(
+								&tree,
+								&self.vfs,
+								path,
+								current_path,
+								ids,
+								matches!(event, VfsEvent::Delete(_)),
+							) {
 							return;
 						}
 						break ids.to_owned();
@@ -228,15 +233,22 @@ impl Handler {
 			// Lock order matches the rest of the daemon: tree before project
 			let workspace_dir = lock!(self.project).workspace_dir.clone();
 
-			let mut changes = Changes::new();
 			let mut pre_states: HashMap<Ref, Captured> = HashMap::new();
+			let addition = match event {
+				VfsEvent::Create(_) | VfsEvent::Write(_) => batch.add_script(path, &ids, &mut tree, &self.vfs),
+				_ => None,
+			};
 
-			for id in ids {
-				let capture = engine_on.then_some((workspace_dir.as_path(), &mut pre_states));
-				if let Some(processed) = batch.read(id, &mut tree, &self.vfs, capture) {
-					changes.extend(processed);
+			let changes = addition.unwrap_or_else(|| {
+				let mut changes = Changes::new();
+				for id in ids {
+					let capture = engine_on.then_some((workspace_dir.as_path(), &mut pre_states));
+					if let Some(processed) = batch.read(id, &mut tree, &self.vfs, capture) {
+						changes.extend(processed);
+					}
 				}
-			}
+				changes
+			});
 
 			if engine_on {
 				self.gate_fs_changes(changes, &tree, &pre_states)
