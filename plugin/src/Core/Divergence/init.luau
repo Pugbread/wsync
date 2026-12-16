@@ -52,7 +52,7 @@ local MAX_DESCENDANTS = 1000
 --- SHA-256 of a script's LF-normalized editor source — the text live sync
 --- and the bulk pull would send (open drafts included), normalized the way
 --- the daemon hashes its files. nil for non-scripts or unreadable sources.
-local function sourceHashOf(instance: Instance): string?
+local function sourceHashOf(instance: Instance, inspectedSource: string?): string?
 	local isScript = false
 
 	pcall(function()
@@ -63,21 +63,22 @@ local function sourceHashOf(instance: Instance): string?
 		return nil
 	end
 
-	local ok, source = pcall(function()
-		return ScriptEditorService:GetEditorSource(instance :: any)
-	end)
-
-	if not ok or type(source) ~= "string" then
-		ok, source = pcall(function()
-			return (instance :: any).Source
+	local normalized = inspectedSource
+	if normalized == nil then
+		local ok, source = pcall(function()
+			return ScriptEditorService:GetEditorSource(instance :: any)
 		end)
+		if not ok or type(source) ~= "string" then
+			ok, source = pcall(function()
+				return (instance :: any).Source
+			end)
+		end
+		if not ok or type(source) ~= "string" then
+			return nil
+		end
+		normalized = source :: string
 	end
 
-	if not ok or type(source) ~= "string" then
-		return nil
-	end
-
-	local normalized = source :: string
 	if string.find(normalized, "\r", 1, true) then
 		normalized = normalized:gsub("\r\n", "\n")
 	end
@@ -104,7 +105,8 @@ local function descendantsOf(root: Instance): ({ Protocol.Descendant }, boolean)
 				continue
 			end
 
-			if ReadProcessor.isExcluded(child) then
+			local excluded, source = ReadProcessor.isExcluded(child)
+			if excluded then
 				continue
 			end
 
@@ -118,7 +120,7 @@ local function descendantsOf(root: Instance): ({ Protocol.Descendant }, boolean)
 			table.insert(found, {
 				path = path,
 				class = child.ClassName,
-				sourceSha256 = sourceHashOf(child),
+				sourceSha256 = sourceHashOf(child, source),
 			})
 
 			walk(child, path)

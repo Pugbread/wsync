@@ -51,20 +51,20 @@ end
 --- Editor-aware source read (the Bulk/Inspect convention): an open editor
 --- draft is what the user is looking at, so it is what decides. Falls back
 --- to the raw property; nil when the source cannot be read at all.
-local function readSource(instance: Instance): string?
+local function readSource(instance: Instance): (string?, boolean)
 	local ok, source = pcall(function()
 		return ScriptEditorService:GetEditorSource(instance :: any)
 	end)
 
 	if ok and type(source) == "string" then
-		return source
+		return source, true
 	end
 
 	local rawOk, raw = pcall(function()
 		return (instance :: any).Source
 	end)
 
-	return if rawOk and type(raw) == "string" then raw else nil
+	return (if rawOk and type(raw) == "string" then raw else nil), false
 end
 
 local ReadProcessor = {}
@@ -111,14 +111,18 @@ end
 --- Does this instance carry the `--!ignoresync` directive (SyncScope)? Only
 --- scripts can. A script whose source cannot be read stays in sync rather
 --- than silently dropping out of it.
-function ReadProcessor.isIgnoredScript(instance: Instance): boolean
+function ReadProcessor.isIgnoredScript(instance: Instance): (boolean, string?)
 	if not instance:IsA("LuaSourceContainer") then
-		return false
+		return false, nil
 	end
 
-	local source = readSource(instance)
+	local source, editor = readSource(instance)
+	local ignored = source ~= nil and SyncScope.sourceIgnoresSync(source)
 
-	return source ~= nil and SyncScope.sourceIgnoresSync(source)
+	-- Only forward a successful editor read to this same synchronous
+	-- snapshot. A raw fallback still leaves the normal property reader
+	-- responsible for deciding what can be synced.
+	return ignored, if editor and not ignored then source else nil
 end
 
 --- Does this instance carry the `AvoidSync` attribute (SyncScope)? Any class
@@ -135,23 +139,20 @@ end
 --- The marker keeping this instance in Studio — the attribute name or the
 --- directive, for log lines — or nil when it is in sync. The attribute is
 --- read first: it costs one property read, the directive reads a Source.
-function ReadProcessor.exclusionOf(instance: Instance): string?
+function ReadProcessor.exclusionOf(instance: Instance): (string?, string?)
 	if ReadProcessor.hasAvoidSync(instance) then
-		return SyncScope.AVOID_SYNC_ATTRIBUTE
+		return SyncScope.AVOID_SYNC_ATTRIBUTE, nil
 	end
 
-	if ReadProcessor.isIgnoredScript(instance) then
-		return SyncScope.IGNORE_DIRECTIVE
-	end
-
-	return nil
+	local ignored, source = ReadProcessor.isIgnoredScript(instance)
+	return if ignored then SyncScope.IGNORE_DIRECTIVE else nil, source
 end
 
---- Is this instance kept in Studio by either marker? The one predicate every
---- sync path asks: `onAdd`, hydrate, the connect diff, the arrival of daemon
---- changes and the bulk `read_subtree` walk.
-function ReadProcessor.isExcluded(instance: Instance): boolean
-	return ReadProcessor.exclusionOf(instance) ~= nil
+--- The second result is the editor text already checked for a directive.
+--- It is never retained across events.
+function ReadProcessor.isExcluded(instance: Instance): (boolean, string?)
+	local marker, source = ReadProcessor.exclusionOf(instance)
+	return marker ~= nil, source
 end
 
 --- Remember an instance that was left out of sync for a marker, so that
@@ -183,7 +184,11 @@ end
 --- form — the shared read/validate/encode pass behind `onAdd` and `onChange`,
 --- also reused by the bulk-transfer `read_subtree` op (which skips `Source`
 --- via `skipProperties` and carries it as a SHA-256 manifest instead).
-function ReadProcessor.snapshotProperties(instance: Instance, skipProperties: { [string]: boolean }?): Types.Properties
+function ReadProcessor.snapshotProperties(
+	instance: Instance,
+	skipProperties: { [string]: boolean }?,
+	inspectedSource: string?
+): Types.Properties
 	local properties = {}
 
 	for property, default in Dom.getDefaultProperties(instance.ClassName) do
@@ -191,7 +196,12 @@ function ReadProcessor.snapshotProperties(instance: Instance, skipProperties: { 
 			continue
 		end
 
-		local readSuccess, instanceValue = Dom.readProperty(instance, property)
+		local readSuccess, instanceValue
+		if property == "Source" and inspectedSource ~= nil then
+			readSuccess, instanceValue = true, inspectedSource
+		else
+			readSuccess, instanceValue = Dom.readProperty(instance, property)
+		end
 
 		if not readSuccess then
 			local err = Error.new(Error.ReadFailed, property, instance, instanceValue.kind)
@@ -241,7 +251,7 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 		return nil
 	end
 
-	local marker = ReadProcessor.exclusionOf(instance)
+	local marker, inspectedSource = ReadProcessor.exclusionOf(instance)
 
 	if marker then
 		-- The whole subtree stays out with it: children are only ever added
@@ -263,7 +273,7 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 	local children = {}
 
 	if self.shouldSyncProperties(instance) then
-		properties = ReadProcessor.snapshotProperties(instance)
+		properties = ReadProcessor.snapshotProperties(instance, nil, inspectedSource)
 	end
 
 	for _, child in instance:GetChildren() do
@@ -323,7 +333,7 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 	return snapshot
 end
 
-function ReadProcessor:onChange(instance: Instance, property: string?): Types.UpdatedSnapshot?
+function ReadProcessor:onChange(instance: Instance, property: string?, inspectedSource: string?): Types.UpdatedSnapshot?
 	Log.trace("Detected change of", instance, property)
 
 	local id = self.tree:getId(instance)
@@ -347,7 +357,7 @@ function ReadProcessor:onChange(instance: Instance, property: string?): Types.Up
 		return Snapshot.newUpdated(id):withName(instance.Name)
 	end
 
-	return Snapshot.newUpdated(id):withProperties(ReadProcessor.snapshotProperties(instance))
+	return Snapshot.newUpdated(id):withProperties(ReadProcessor.snapshotProperties(instance, nil, inspectedSource))
 end
 
 --- The exclusion boundary (SyncScope), checked on every Source and Attributes
@@ -357,18 +367,18 @@ end
 --- instance deleted in Studio. One that was kept out and dropped its marker
 --- comes back as an addition. Returns the resulting changes, or nil when the
 --- edit did not cross the line and is an ordinary change for `onChange`.
-function ReadProcessor:onExclusionChange(instance: Instance, property: string?): Types.Changes?
+function ReadProcessor:onExclusionChange(instance: Instance, property: string?): (Types.Changes?, string?)
 	if property ~= "Source" and property ~= "Attributes" then
-		return nil
+		return nil, nil
 	end
 
 	local id = self.tree:getId(instance)
 
 	if id then
-		local marker = ReadProcessor.exclusionOf(instance)
+		local marker, inspectedSource = ReadProcessor.exclusionOf(instance)
 
 		if not marker then
-			return nil
+			return nil, inspectedSource
 		end
 
 		Log.info(`'{instance.Name}' now carries {marker} — it stays in Studio and its disk copy is removed`)
@@ -378,11 +388,11 @@ function ReadProcessor:onExclusionChange(instance: Instance, property: string?):
 		local changes = Changes.new()
 		changes:remove(id)
 
-		return changes
+		return changes, nil
 	end
 
 	if not self.excluded[instance] or ReadProcessor.isExcluded(instance) then
-		return nil
+		return nil, nil
 	end
 
 	self.excluded[instance] = nil
@@ -393,7 +403,7 @@ function ReadProcessor:onExclusionChange(instance: Instance, property: string?):
 		-- Nowhere to attach it yet (its parent is not synced either): it
 		-- stays out, and stays a candidate for when that changes
 		self.excluded[instance] = true
-		return nil
+		return nil, nil
 	end
 
 	Log.info(`'{instance.Name}' is no longer kept in Studio — syncing it to disk`)
@@ -401,7 +411,7 @@ function ReadProcessor:onExclusionChange(instance: Instance, property: string?):
 	local changes = Changes.new()
 	changes:add(snapshot)
 
-	return changes
+	return changes, nil
 end
 
 --- Daemon changes land tracked (the write processor pairs whatever it
@@ -505,12 +515,12 @@ function ReadProcessor:onEvent(event: Types.WatcherEvent): Types.Changes
 			changes:add(snapshot)
 		end
 	elseif kind == "Change" then
-		local crossed = self:onExclusionChange(event.instance, event.property)
+		local crossed, inspectedSource = self:onExclusionChange(event.instance, event.property)
 
 		if crossed then
 			changes:join(crossed)
 		else
-			local snapshot = self:onChange(event.instance, event.property)
+			local snapshot = self:onChange(event.instance, event.property, inspectedSource)
 
 			if snapshot then
 				changes:update(snapshot)

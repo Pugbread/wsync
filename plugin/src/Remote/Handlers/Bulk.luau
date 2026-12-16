@@ -49,7 +49,7 @@ export type Session = {
 	shouldSyncProperties: (instance: Instance) -> boolean,
 	-- The exclusion rule (SyncScope: `AvoidSync` / `--!ignoresync`),
 	-- injected for the same reason
-	isExcluded: (instance: Instance) -> boolean,
+	isExcluded: (instance: Instance) -> (boolean, string?),
 }
 
 local Bulk = {}
@@ -243,11 +243,19 @@ end
 
 --- Capture a script's current source into the cache: these exact bytes (and
 --- their SHA-256) are what the manifest reports and `source_read` serves.
-local function captureSource(instance: Instance, refHex: string, now: number): SourceCache.Entry
-	local ok, source = pcall(readScriptSource, instance)
-
-	if not ok or type(source) ~= "string" then
-		error(Error.new(Error.PLUGIN_ERROR, `failed to read the source of '{instance.Name}'`), 0)
+local function captureSource(
+	instance: Instance,
+	refHex: string,
+	now: number,
+	inspectedSource: string?
+): SourceCache.Entry
+	local source = inspectedSource
+	if source == nil then
+		local ok, current = pcall(readScriptSource, instance)
+		if not ok or type(current) ~= "string" then
+			error(Error.new(Error.PLUGIN_ERROR, `failed to read the source of '{instance.Name}'`), 0)
+		end
+		source = current
 	end
 
 	return SourceCache.capture(cache, refHex, source, SourceHash.hex(instance, source), now)
@@ -276,12 +284,14 @@ local function buildPod(instance: Instance, state: WalkState, forcedRefHex: stri
 		return nil
 	end
 
-	if forcedRefHex == nil and state.session.isExcluded(instance) then
-		-- `AvoidSync` / `--!ignoresync` (SyncScope): the instance and its
-		-- subtree stay in Studio — nothing of it is pulled, so nothing of it
-		-- lands on disk and none of its bytes count against the transfer
-		-- bounds
-		return nil
+	local inspectedSource: string? = nil
+	if forcedRefHex == nil then
+		-- The marker check and the manifest must describe the same text.
+		local excluded, source = state.session.isExcluded(instance)
+		if excluded then
+			return nil
+		end
+		inspectedSource = source
 	end
 
 	state.nodes += 1
@@ -316,7 +326,7 @@ local function buildPod(instance: Instance, state: WalkState, forcedRefHex: stri
 	end
 
 	if isScript then
-		local entry = captureSource(instance, refHex, state.now)
+		local entry = captureSource(instance, refHex, state.now, inspectedSource)
 
 		state.sourceCount += 1
 		state.sources[refHex] = {

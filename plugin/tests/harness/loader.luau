@@ -76,7 +76,11 @@ local realDom = {
 	EncodedValue = ref("DomEncoded"),
 }
 
+local divergence = scriptFor({ Processor = processor, Meta = core.Meta })
+divergence.Protocol = ref("DivergenceProtocol")
+
 local SCRIPTS = {
+	Divergence = divergence,
 	RealDom = realDom,
 	DomDescriptor = scriptFor(realDom),
 	WebSocket = scriptFor(WSync.Transport),

@@ -72,6 +72,7 @@ const MODULES = {
 	Read: "Core/Processor/Read.luau",
 	Write: "Core/Processor/Write.luau",
 	Watcher: "Watcher.luau",
+	Divergence: "Core/Divergence/init.luau",
 	DivergenceProtocol: "Core/Divergence/Protocol.luau",
 	DraftRequire: "Remote/DraftRequire.luau",
 };
