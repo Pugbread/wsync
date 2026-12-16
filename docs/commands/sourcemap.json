@@ -1,0 +1,20 @@
+{
+  "name": "sourcemap",
+  "title": "wsync sourcemap",
+  "category": "Build & sourcemap",
+  "description": "Writes a Rojo-style sourcemap of the project tree for luau-lsp and other editor tooling.",
+  "usage": "wsync sourcemap [<project> [<session>] | --project <path>] [-o|--output <file>] [-w|--watch] [--non-scripts] [-A|--async]",
+  "examples": [
+    "wsync sourcemap --project .",
+    "wsync sourcemap --project . --output sourcemap.json",
+    "wsync sourcemap --project . --watch --non-scripts"
+  ],
+  "notes": [
+    "Requires a project. It serializes the filesystem projection without a daemon or Studio plugin connection.",
+    "Without --output, the sourcemap JSON is printed to stdout. Use --output sourcemap.json to create the file consumed by editor tooling.",
+    "Only script-backed instances and their ancestors are emitted by default. --non-scripts includes non-script instances.",
+    "--watch regenerates on each tree change, printing another JSON value to stdout or rewriting --output. It stays in the foreground unless --async or the run_async configuration is enabled.",
+    "--project is the named alternative to the first positional project path. To supply a legacy session identifier, use the positional form: wsync sourcemap <project> <session> --watch. Do not provide both project forms.",
+    "wsync repair sourcemap is the maintenance path to rebuild a missing or stale sourcemap once."
+  ]
+}

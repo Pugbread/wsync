@@ -107,14 +107,11 @@ fn copy_then_paste_round_trips_across_projects() {
 		json!(["Workspace/Boss", "ReplicatedStorage/BossConfig"])
 	);
 
-	// The pump really paged
-	assert!(
-		journal_ops(&copy_journal)
-			.iter()
-			.filter(|op| *op == "clipboard_read")
-			.count() >= 2,
-		"a 100 KB payload must take more than one 64 KiB chunk"
-	);
+	let reads = journal_ops(&copy_journal)
+		.iter()
+		.filter(|op| *op == "clipboard_read")
+		.count();
+	assert!(reads >= 2, "a 100 KB payload must take more than one 64 KiB chunk");
 
 	// The state-dir clipboard: payload byte-for-byte, sidecar describing it
 	let clipboard = sandbox.state.path().join("clipboard.rbxm");
