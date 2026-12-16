@@ -69,7 +69,8 @@ mod debounced_event;
 mod testing;
 
 use std::{
-	collections::{HashMap, VecDeque},
+	collections::{BTreeMap, VecDeque},
+	ops::Bound::{Excluded, Unbounded},
 	path::PathBuf,
 	sync::{
 		atomic::{AtomicBool, Ordering},
@@ -181,7 +182,7 @@ impl Queue {
 
 #[derive(Debug)]
 pub(crate) struct DebounceDataInner<T> {
-	queues: HashMap<PathBuf, Queue>,
+	queues: BTreeMap<PathBuf, Queue>,
 	cache: T,
 	rename_event: Option<(DebouncedEvent, Option<FileId>)>,
 	rescan_event: Option<DebouncedEvent>,
@@ -193,7 +194,7 @@ pub(crate) struct DebounceDataInner<T> {
 impl<T: FileIdCache> DebounceDataInner<T> {
 	pub(crate) fn new(cache: T, timeout: Duration, merge_renames: bool) -> Self {
 		Self {
-			queues: HashMap::new(),
+			queues: BTreeMap::new(),
 			cache,
 			rename_event: None,
 			rescan_event: None,
@@ -203,11 +204,31 @@ impl<T: FileIdCache> DebounceDataInner<T> {
 		}
 	}
 
+	fn idle(&self) -> bool {
+		self.queues.is_empty() && self.rescan_event.is_none() && self.errors.is_empty()
+	}
+
+	// The front event controls when the queue can first make progress.
+	fn next_delay(&self, tick: Duration) -> Option<Duration> {
+		if !self.errors.is_empty() {
+			return Some(tick);
+		}
+		let oldest = self
+			.queues
+			.values()
+			.filter_map(|queue| queue.events.front())
+			.chain(self.rescan_event.iter())
+			.map(|event| event.time)
+			.min()?;
+		let age = Instant::now().saturating_duration_since(oldest);
+		Some(self.timeout.saturating_sub(age).max(tick))
+	}
+
 	/// Retrieve a vec of debounced events, removing them if not continuous
 	pub fn debounced_events(&mut self) -> Vec<DebouncedEvent> {
 		let now = Instant::now();
 		let mut events_expired = Vec::with_capacity(self.queues.len());
-		let mut queues_remaining = HashMap::with_capacity(self.queues.len());
+		let timeout = self.timeout;
 
 		if let Some(event) = self.rescan_event.take() {
 			if now.saturating_duration_since(event.time) >= self.timeout {
@@ -218,38 +239,25 @@ impl<T: FileIdCache> DebounceDataInner<T> {
 			}
 		}
 
-		// TODO: perfect fit for drain_filter https://github.com/rust-lang/rust/issues/59618
-		for (path, mut queue) in self.queues.drain() {
-			let mut kind_index = HashMap::new();
-
-			while let Some(event) = queue.events.pop_front() {
-				if now.saturating_duration_since(event.time) >= self.timeout {
-					// remove previous event of the same kind
-					if let Some(idx) = kind_index.get(&event.kind).copied() {
-						events_expired.remove(idx);
-
-						kind_index.values_mut().for_each(|i| {
-							if *i > idx {
-								*i -= 1
-							}
-						})
-					}
-
-					kind_index.insert(event.kind, events_expired.len());
-
-					events_expired.push(event);
-				} else {
-					queue.events.push_front(event);
+		// Retain pending queues in place. A path normally has one event,
+		// so search only its own short slice and avoid a map per file.
+		self.queues.retain(|_, queue| {
+			let start = events_expired.len();
+			while let Some(event) = queue.events.front() {
+				if now.saturating_duration_since(event.time) < timeout {
 					break;
 				}
+				let event = queue.events.pop_front().unwrap();
+				if let Some(index) = events_expired[start..]
+					.iter()
+					.position(|previous| previous.kind == event.kind)
+				{
+					events_expired.remove(start + index);
+				}
+				events_expired.push(event);
 			}
-
-			if !queue.events.is_empty() {
-				queues_remaining.insert(path, queue);
-			}
-		}
-
-		self.queues = queues_remaining;
+			!queue.events.is_empty()
+		});
 
 		// order events for different files chronologically, but keep the order of events for the same file
 		events_expired.sort_by(|event_a, event_b| {
@@ -474,8 +482,17 @@ impl<T: FileIdCache> DebounceDataInner<T> {
 	fn push_remove_event(&mut self, event: Event, time: Instant) {
 		let path = &event.paths[0];
 
-		// remove child queues
-		self.queues.retain(|p, _| !p.starts_with(path) || p == path);
+		// Paths sort by components. Descendants are contiguous after the
+		// parent, so deleting many siblings need not scan every queue.
+		let descendants: Vec<_> = self
+			.queues
+			.range::<PathBuf, _>((Excluded(path), Unbounded))
+			.take_while(|(child, _)| child.starts_with(path))
+			.map(|(child, _)| child.clone())
+			.collect();
+		for child in descendants {
+			self.queues.remove(&child);
+		}
 
 		// remove cached file ids
 		self.cache.remove_path(path);
@@ -516,6 +533,12 @@ impl<T: FileIdCache> DebounceDataInner<T> {
 	}
 }
 
+#[derive(Debug)]
+struct FlushState {
+	pass: Option<Instant>,
+	delivering: bool,
+}
+
 /// Debouncer guard, stops the debouncer on drop.
 #[derive(Debug)]
 pub struct Debouncer<T: Watcher, C: FileIdCache> {
@@ -523,12 +546,12 @@ pub struct Debouncer<T: Watcher, C: FileIdCache> {
 	debouncer_thread: Option<std::thread::JoinHandle<()>>,
 	data: DebounceData<C>,
 	stop: Arc<AtomicBool>,
-	flushed: Arc<Mutex<Option<Instant>>>,
+	flushed: Arc<Mutex<FlushState>>,
 }
 
 impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
 	/// Stop the debouncer, waits for the event thread to finish.
-	/// May block for the duration of one tick_rate.
+	/// Wake a parked event thread before joining it.
 	pub fn stop(mut self) {
 		self.set_stop();
 		if let Some(t) = self.debouncer_thread.take() {
@@ -542,7 +565,10 @@ impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
 	}
 
 	fn set_stop(&self) {
-		self.stop.store(true, Ordering::Relaxed);
+		self.stop.store(true, Ordering::Release);
+		if let Some(worker) = &self.debouncer_thread {
+			worker.thread().unpark();
+		}
 	}
 
 	/// Access to the internally used notify Watcher backend
@@ -555,14 +581,32 @@ impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
 		MutexGuard::map(self.data.lock(), |data| &mut data.cache)
 	}
 
+	/// True if no event received through the cutoff still needs delivery.
+	/// An empty queue only counts after the handler has returned. Under a
+	/// continuous stream of later events, a completed pass is sufficient.
+	pub fn delivered_through(&self, cutoff: Instant) -> bool {
+		let data = self.data.lock();
+		let state = self.flushed.lock();
+		Instant::now() >= cutoff
+			&& ((data.idle() && !state.delivering)
+				|| state
+					.pass
+					.map_or(false, |pass| pass >= cutoff + data.timeout))
+	}
+
 	/// WSync addition: when the most recent *completed* flush pass started.
 	/// Every raw event that reached the debouncer at least `timeout` before
 	/// this instant has been handed to the event handler (and the handler
 	/// has returned), so a caller can wait for the debouncer to drain
-	/// everything older than a point in time instead of sleeping. `None`
-	/// until the first pass completes.
+	/// everything older than a point in time instead of sleeping.
+	/// When idle, the caller completes an empty pass under the same lock.
 	pub fn last_flush(&self) -> Option<Instant> {
-		*self.flushed.lock()
+		let data = self.data.lock();
+		let mut state = self.flushed.lock();
+		if data.idle() && !state.delivering {
+			state.pass = Some(Instant::now());
+		}
+		state.pass
 	}
 }
 
@@ -611,7 +655,10 @@ pub fn new_debouncer_opt<F: DebounceEventHandler, T: Watcher, C: FileIdCache + S
 		})?,
 	};
 
-	let flushed = Arc::new(Mutex::new(None));
+	let flushed = Arc::new(Mutex::new(FlushState {
+		pass: Some(Instant::now()),
+		delivering: false,
+	}));
 
 	let data_c = data.clone();
 	let stop_c = stop.clone();
@@ -622,7 +669,18 @@ pub fn new_debouncer_opt<F: DebounceEventHandler, T: Watcher, C: FileIdCache + S
 			if stop_c.load(Ordering::Acquire) {
 				break;
 			}
-			std::thread::sleep(tick);
+			// No periodic wakeups when idle. unpark retains its token if
+			// the first event arrives between checking and parking.
+			let delay = data_c.lock().next_delay(tick);
+			if let Some(delay) = delay {
+				std::thread::park_timeout(delay);
+			} else {
+				std::thread::park();
+				continue;
+			}
+			if stop_c.load(Ordering::Acquire) {
+				break;
+			}
 			let pass = Instant::now();
 			let send_data;
 			let errors;
@@ -630,6 +688,7 @@ pub fn new_debouncer_opt<F: DebounceEventHandler, T: Watcher, C: FileIdCache + S
 				let mut lock = data_c.lock();
 				send_data = lock.debounced_events();
 				errors = lock.errors();
+				flushed_c.lock().delivering = true;
 			}
 			if !send_data.is_empty() {
 				event_handler.handle_event(Ok(send_data));
@@ -638,22 +697,35 @@ pub fn new_debouncer_opt<F: DebounceEventHandler, T: Watcher, C: FileIdCache + S
 				event_handler.handle_event(Err(errors));
 			}
 			// Stamped after the handler returned: the pass is complete
-			*flushed_c.lock() = Some(pass);
+			let mut state = flushed_c.lock();
+			state.pass = Some(pass);
+			state.delivering = false;
 		})?;
 
 	let data_c = data.clone();
+	let worker = thread.thread().clone();
 	let watcher = T::new(
 		move |e: Result<Event, Error>| {
 			let mut lock = data_c.lock();
+			let idle = lock.idle();
 
 			match e {
 				Ok(e) => lock.add_event(e),
 				// can't have multiple TX, so we need to pipe that through our debouncer
 				Err(e) => lock.add_error(e),
 			}
+			if idle && !lock.idle() {
+				worker.unpark();
+			}
 		},
 		config,
-	)?;
+	)
+	.map_err(|err| {
+		// Construction failed after starting the worker.
+		stop.store(true, Ordering::Release);
+		thread.thread().unpark();
+		err
+	})?;
 
 	let guard = Debouncer {
 		watcher,

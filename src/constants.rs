@@ -154,8 +154,8 @@ pub const WAIT_SYNCED_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const WAIT_SYNCED_MAX_TIMEOUT_MS: u64 = 600_000;
 
 /// `wait-synced`: grace for the OS to deliver a finished write to the file
-/// watcher. The debouncer stage waits for a flush pass that started at least
-/// this long plus the debounce window after the barrier began. The OS queue
+/// watcher. At that cutoff the debouncer must prove delivery either by
+/// being fully idle or by finishing a pass covering the cutoff. The OS queue
 /// is the one leg nothing can observe, so this is the barrier's only
 /// time-based assumption; FSEvents/inotify normally deliver within a few ms
 pub const WATCHER_DELIVERY_SLACK: Duration = Duration::from_millis(150);

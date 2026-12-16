@@ -159,6 +159,13 @@ impl VfsBackend for StdBackend {
 		self.debouncer.as_ref().and_then(VfsDebouncer::last_flush)
 	}
 
+	fn delivered_through(&self, cutoff: Instant) -> bool {
+		self.debouncer.as_ref().map_or_else(
+			|| Instant::now() >= cutoff,
+			|debouncer| debouncer.delivered_through(cutoff),
+		)
+	}
+
 	fn suppressed_events(&self) -> u64 {
 		self.debouncer.as_ref().map_or(0, VfsDebouncer::suppressed)
 	}

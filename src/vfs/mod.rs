@@ -65,6 +65,11 @@ pub trait VfsBackend: Send {
 		None
 	}
 
+	/// No watcher on virtual or one-shot filesystems.
+	fn delivered_through(&self, cutoff: Instant) -> bool {
+		Instant::now() >= cutoff
+	}
+
 	/// Watcher events dropped as echoes of the processor's own writes
 	fn suppressed_events(&self) -> u64 {
 		0
@@ -168,6 +173,13 @@ impl Vfs {
 	/// See [`VfsBackend::last_flush`]
 	pub fn last_flush(&self) -> Option<Instant> {
 		lock!(self.inner).last_flush()
+	}
+
+	/// Check held events *after* the debouncer. A completed handler may
+	/// have moved a batch into the write window just before this check.
+	pub fn delivered_through(&self, cutoff: Instant) -> bool {
+		let backend = lock!(self.inner);
+		backend.delivered_through(cutoff) && backend.held_events() == 0
 	}
 
 	/// Watcher events handed to the processor but not yet processed

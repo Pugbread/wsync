@@ -1,7 +1,7 @@
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use log::{debug, trace, warn};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, FileIdMap};
+use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, DebouncedEvent, Debouncer, NoCache};
 use std::{
 	collections::HashMap,
 	io::{self, Result},
@@ -70,7 +70,7 @@ impl Held {
 }
 
 pub struct VfsDebouncer {
-	inner: Debouncer<RecommendedWatcher, FileIdMap>,
+	inner: Debouncer<RecommendedWatcher, NoCache>,
 	pause_state: Arc<RwLock<(bool, Instant)>>,
 	receiver: Receiver<VfsEvent>,
 	suppressed: Arc<AtomicU64>,
@@ -209,7 +209,18 @@ impl VfsDebouncer {
 				.expect("failed to spawn the held-event thread");
 		}
 
-		let debouncer = new_debouncer(DEBOUNCE_TIMEOUT, None, handler, false).unwrap();
+		// WSync resolves renames by projected name and class. With rename
+		// merging off, the debouncer never compares file IDs. Populating
+		// that cache would walk every served directory a second time.
+		let debouncer = new_debouncer_opt(
+			DEBOUNCE_TIMEOUT,
+			None,
+			handler,
+			false,
+			NoCache,
+			notify::Config::default(),
+		)
+		.unwrap();
 
 		Self {
 			inner: debouncer,
@@ -229,14 +240,12 @@ impl VfsDebouncer {
 		};
 
 		self.inner.watcher().watch(path, recursive).map_err(map_error)?;
-		self.inner.cache().add_root(path, recursive);
 
 		Ok(())
 	}
 
 	pub fn unwatch(&mut self, path: &Path) -> Result<()> {
 		self.inner.watcher().unwatch(path).map_err(map_error)?;
-		self.inner.cache().remove_root(path);
 
 		Ok(())
 	}
@@ -258,6 +267,10 @@ impl VfsDebouncer {
 	/// it is in (or already through) the processor channel
 	pub fn last_flush(&self) -> Option<Instant> {
 		self.inner.last_flush()
+	}
+
+	pub fn delivered_through(&self, cutoff: Instant) -> bool {
+		self.inner.delivered_through(cutoff)
 	}
 
 	/// Watcher events dropped so far as echoes: they arrived while the
@@ -371,5 +384,81 @@ fn debounce(event: &DebouncedEvent) -> Option<VfsEvent> {
 		EventKind::Remove(_) => Some(VfsEvent::Delete(event_path!(event))),
 		EventKind::Modify(_) => Some(VfsEvent::Write(event_path!(event))),
 		_ => None,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use notify::{
+		event::{ModifyKind, RemoveKind},
+		Event, EventHandler, WatcherKind,
+	};
+
+	struct Events(Box<dyn EventHandler>);
+
+	impl Watcher for Events {
+		fn new<F: EventHandler>(handler: F, _: notify::Config) -> notify::Result<Self> {
+			Ok(Self(Box::new(handler)))
+		}
+
+		fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+			Ok(())
+		}
+
+		fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+			Ok(())
+		}
+
+		fn kind() -> WatcherKind {
+			WatcherKind::NullWatcher
+		}
+	}
+
+	impl Events {
+		fn emit(&mut self, path: &str, kind: EventKind) {
+			self.0.handle_event(Ok(Event::new(kind).add_path(path.into())));
+		}
+	}
+
+	#[test]
+	fn empty_queues_do_not_acknowledge_an_in_flight_handler() {
+		let (entered, pending) = crossbeam_channel::bounded(1);
+		let (release, gate) = crossbeam_channel::bounded(1);
+		let timeout = Duration::from_secs(5);
+		let mut debouncer: Debouncer<Events, _> = new_debouncer_opt(
+			Duration::from_millis(35),
+			None,
+			move |result: DebounceEventResult| {
+				let events = result.unwrap();
+				entered.send(events).unwrap();
+				gate.recv_timeout(timeout).unwrap();
+			},
+			false,
+			NoCache,
+			notify::Config::default(),
+		)
+		.unwrap();
+		assert!(debouncer.delivered_through(Instant::now()));
+		for _ in 0..2 {
+			let watcher = debouncer.watcher();
+			watcher.emit("src/old/a", EventKind::Modify(ModifyKind::Any));
+			watcher.emit("src/old/b/c", EventKind::Modify(ModifyKind::Any));
+			watcher.emit("src/older/a", EventKind::Modify(ModifyKind::Any));
+			watcher.emit("src/older/a", EventKind::Modify(ModifyKind::Any));
+			watcher.emit("src/old", EventKind::Remove(RemoveKind::Folder));
+			let cutoff = Instant::now();
+			let events = pending.recv_timeout(timeout).unwrap();
+			assert_eq!(events.len(), 2);
+			assert_eq!(events[0].paths, vec![PathBuf::from("src/older/a")]);
+			assert_eq!(events[1].paths, vec![PathBuf::from("src/old")]);
+			assert!(!debouncer.delivered_through(cutoff));
+			release.send(()).unwrap();
+			while !debouncer.delivered_through(cutoff) {
+				assert!(cutoff.elapsed() < timeout);
+				std::thread::yield_now();
+			}
+		}
+		debouncer.stop();
 	}
 }
