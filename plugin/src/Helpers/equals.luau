@@ -1,7 +1,4 @@
 --!strict
-local WSync = script:FindFirstAncestor("WSync")
-
-local Util = require(WSync.Util)
 
 local function fuzzy(a: number, b: number): boolean
 	return math.abs(a - b) < 0.0001
@@ -39,30 +36,57 @@ local function equals(a: any, b: any): boolean
 	elseif tA == "number" and tB == "EnumItem" then
 		return a == b.Value
 	elseif tA == "table" and tB == "table" then
-		if #a ~= #b or Util.len(a) ~= Util.len(b) then
+		if #a ~= #b then
 			return false
 		end
 
-		for kA, vA in a do
-			local found = false
-
-			for kB, vB in b do
-				if equals(kA, kB) then
-					if not equals(vA, vB) then
-						return false
-					end
-
-					found = true
-					break
+		-- Plain attribute maps and arrays have unique, directly addressable
+		-- keys. Numeric keys also compare against nearby numbers and enums,
+		-- so only index them directly when the other keys are unambiguous.
+		local plain = getmetatable(a) == nil and getmetatable(b) == nil
+		local integral = plain
+		local count = 0
+		for key in b do
+			count += 1
+			if integral then
+				local kind = typeof(key)
+				if kind == "EnumItem" or (kind == "number" and key % 1 ~= 0) then
+					integral = false
 				end
-			end
-
-			if not found then
-				return false
 			end
 		end
 
-		return true
+		for kA, vA in a do
+			count -= 1
+			if count < 0 then
+				return false
+			end
+
+			local kind = typeof(kA)
+			if plain and (kind == "string" or kind == "boolean" or (integral and kind == "number" and kA % 1 == 0)) then
+				local value = rawget(b, kA)
+				if value == nil or not equals(vA, value) then
+					return false
+				end
+			else
+				-- Preserve deep key equality and custom iteration semantics.
+				local found = false
+				for kB, vB in b do
+					if equals(kA, kB) then
+						if not equals(vA, vB) then
+							return false
+						end
+						found = true
+						break
+					end
+				end
+				if not found then
+					return false
+				end
+			end
+		end
+
+		return count == 0
 	elseif tA == "buffer" and tB == "buffer" then
 		return buffer.tostring(a) == buffer.tostring(b)
 	end
