@@ -286,11 +286,25 @@ impl SyncRule {
 	}
 
 	pub fn resolve(&self, path: &Path) -> Option<ResolvedSyncRule> {
+		self.resolve_path(path, false)
+	}
+
+	pub(crate) fn resolve_path(&self, path: &Path, known_file: bool) -> Option<ResolvedSyncRule> {
 		if let Some(pattern) = &self.pattern {
 			if pattern.matches_path(path) && !self.is_excluded(path) && self.middleware != Middleware::InstanceData {
 				return Some(ResolvedSyncRule {
 					middleware: self.middleware.clone(),
-					name: self.get_name(path),
+					// get_stem probes the filesystem to distinguish a dotted
+					// folder. A typed listing established that distinction.
+					name: if known_file && self.suffix.is_none() {
+						path.file_stem()
+							.unwrap_or_default()
+							.to_str()
+							.unwrap_or_default()
+							.to_owned()
+					} else {
+						self.get_name(path)
+					},
 				});
 			}
 		}
@@ -442,6 +456,10 @@ impl Context {
 				.chain(&rule.child_pattern)
 				.any(|pattern| pattern.matches(name) || (name != lower && pattern.matches(&lower)))
 		})
+	}
+
+	pub(crate) fn uses_builtin_rules(&self) -> bool {
+		self.rules.sync_rules.is_empty()
 	}
 
 	pub fn sync_rules(&self) -> &Vec<SyncRule> {

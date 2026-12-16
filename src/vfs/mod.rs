@@ -20,10 +20,28 @@ pub enum VfsEvent {
 	Write(PathBuf),
 }
 
+/// A directory walk can reuse a file type supplied by the OS. Backends
+/// without such a hint, and symlinks, keep the normal path-based checks.
+pub type ListedEntry = (PathBuf, Option<std::fs::FileType>);
+
+pub(crate) fn disk_entries(path: &Path) -> Result<Vec<ListedEntry>> {
+	std::fs::read_dir(path)?
+		.map(|entry| {
+			let entry = entry?;
+			let kind = entry.file_type().ok().filter(|kind| !kind.is_symlink());
+			Ok((entry.path(), kind))
+		})
+		.collect()
+}
+
 pub trait VfsBackend: Send {
 	fn read(&self, path: &Path) -> Result<Vec<u8>>;
 	fn read_to_string(&self, path: &Path) -> Result<String>;
 	fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>>;
+
+	fn list_entries(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+		Ok(self.read_dir(path)?.into_iter().map(|path| (path, None)).collect())
+	}
 
 	fn write(&mut self, path: &Path, contents: &[u8]) -> Result<()>;
 	fn create_dir(&mut self, path: &Path) -> Result<()>;
@@ -93,6 +111,10 @@ impl Vfs {
 
 	pub fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>> {
 		lock!(self.inner).read_dir(path)
+	}
+
+	pub(crate) fn list_entries(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+		lock!(self.inner).list_entries(path)
 	}
 
 	pub fn write(&self, path: &Path, contents: &[u8]) -> Result<()> {

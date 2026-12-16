@@ -56,6 +56,10 @@ impl VfsBackend for StdBackend {
 		Ok(paths)
 	}
 
+	fn list_entries(&self, path: &Path) -> Result<Vec<super::ListedEntry>> {
+		super::disk_entries(path)
+	}
+
 	// Every write through the VFS is the processor's own: noted so the event
 	// it causes is dropped as an echo instead of being synced back
 

@@ -15,7 +15,7 @@ use std::{
 use self::data::DataSnapshot;
 use crate::{
 	core::{
-		meta::{Context, Source},
+		meta::{Context, ResolvedSyncRule, Source},
 		snapshot::Snapshot,
 	},
 	crash_handler::{self, Breadcrumb},
@@ -503,18 +503,34 @@ fn snapshot_path(path: &Path, context: &Context, vfs: &Vfs, redirect: bool) -> R
 
 /// Snapshot of an entry `layout::read_layout` returned as a child: already
 /// known to be projected, not an init file and not shadowed
-fn snapshot_child(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
+fn snapshot_child(
+	path: &Path,
+	context: &Context,
+	vfs: &Vfs,
+	kind: &layout::ChildKind,
+	no_sidecars: bool,
+) -> Result<Option<Snapshot>> {
 	let _frame = SnapshotFrame::enter(path, || format!("snapshotting {}", path.display()))?;
 
-	// The file check already proves existence on the most common path.
-	if vfs.is_file(path) {
-		new_snapshot_file(path, context, vfs)
-	} else if vfs.exists(path) {
-		snapshot_dir(path, context, vfs)
-	} else {
+	let result = match kind {
+		layout::ChildKind::File(Some(rule)) => snapshot_file(path, context, vfs, rule, no_sidecars),
+		layout::ChildKind::File(None) => return Ok(None),
+		layout::ChildKind::Directory => snapshot_dir(path, context, vfs),
+		layout::ChildKind::Unknown if vfs.is_file(path) => new_snapshot_file(path, context, vfs),
+		layout::ChildKind::Unknown if vfs.exists(path) => snapshot_dir(path, context, vfs),
+		layout::ChildKind::Unknown => {
+			vfs.unwatch(path)?;
+			return Ok(None);
+		}
+	};
+
+	// A save may rename or remove a listed entry before we open it. Only
+	// pay for a second metadata check on error. Preserve parse/read errors.
+	if result.is_err() && !vfs.exists(path) {
 		vfs.unwatch(path)?;
-		Ok(None)
+		return Ok(None);
 	}
+	result
 }
 
 /// Create a snapshot of a directory: the instance its winning init file
@@ -539,28 +555,36 @@ fn snapshot_dir(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snap
 /// Create a snapshot of a regular file,
 /// example: `foo/bar.luau`
 fn new_snapshot_file(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
-	if let Some((_, resolved)) = layout::file_rule(path, context) {
-		let middleware = resolved.middleware;
-		let name = resolved.name;
+	let Some((_, rule)) = layout::file_rule(path, context) else {
+		return Ok(None);
+	};
+	snapshot_file(path, context, vfs, &rule, false)
+}
 
-		let mut snapshot = middleware.read(path, context, vfs)?;
+fn snapshot_file(
+	path: &Path,
+	context: &Context,
+	vfs: &Vfs,
+	rule: &ResolvedSyncRule,
+	no_sidecars: bool,
+) -> Result<Option<Snapshot>> {
+	let mut snapshot = rule.middleware.read(path, context, vfs)?;
 
-		if middleware != Middleware::Project {
-			snapshot.set_name(&name);
-			snapshot.meta.set_context(context);
-			snapshot.meta.set_source(Source::file(path));
-		} else if snapshot.class == "Folder" && snapshot.children.is_empty() {
-			return Ok(None);
-		}
+	if rule.middleware != Middleware::Project {
+		snapshot.set_name(&rule.name);
+		snapshot.meta.set_context(context);
+		snapshot.meta.set_source(Source::file(path));
+	} else if snapshot.class == "Folder" && snapshot.children.is_empty() {
+		return Ok(None);
+	}
 
-		if let Some(instance_data) = get_instance_data(&name, Some(&snapshot.class), path, false, context, vfs)? {
+	if !no_sidecars {
+		if let Some(instance_data) = get_instance_data(&rule.name, Some(&snapshot.class), path, false, context, vfs)? {
 			snapshot.apply_data(instance_data);
 		}
-
-		Ok(Some(snapshot))
-	} else {
-		Ok(None)
 	}
+
+	Ok(Some(snapshot))
 }
 
 /// Create a snapshot of a directory from one of its init files,
@@ -605,11 +629,7 @@ fn snapshot_init(
 			}
 		};
 
-		for entry in &layout.children {
-			if let Some(child_snapshot) = snapshot_child(entry, context, vfs)? {
-				snapshot.add_child(child_snapshot);
-			}
-		}
+		dir::read_children(&mut snapshot, &layout.children, Some(layout), context, vfs)?;
 	} else if snapshot.class == "Folder" && snapshot.children.is_empty() {
 		return Ok(None);
 	}
@@ -642,7 +662,7 @@ fn dir_container_class(name: &str) -> Option<&'static str> {
 /// Create snapshot of a directory,
 /// example: `foo/bar`
 fn new_snapshot_dir(path: &Path, layout: &layout::DirLayout, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
-	let mut snapshot = dir::read_dir(path, &layout.children, context, vfs)?;
+	let mut snapshot = dir::read_folder(path, &layout.children, Some(layout), context, vfs)?;
 
 	// Rojo makes every plain directory a Folder; its project node supplies
 	// the container class instead
@@ -652,8 +672,11 @@ fn new_snapshot_dir(path: &Path, layout: &layout::DirLayout, context: &Context, 
 
 	// A data sidecar still wins: it is the explicit statement of what the
 	// instance is, and this inference is only a default
-	if let Some(instance_data) = get_instance_data(&snapshot.name, Some(&snapshot.class), path, true, context, vfs)? {
-		snapshot.apply_data(instance_data);
+	if !layout.no_sidecars {
+		if let Some(instance_data) = get_instance_data(&snapshot.name, Some(&snapshot.class), path, true, context, vfs)?
+		{
+			snapshot.apply_data(instance_data);
+		}
 	}
 
 	Ok(Some(snapshot))
@@ -1006,6 +1029,52 @@ mod tests {
 			.collect();
 		names.sort();
 		names
+	}
+
+	#[test]
+	fn a_directory_walk_rechecks_sidecars_and_custom_templates() {
+		use crate::core::meta::SyncRule;
+		let (_dir, root) = fixture(SRC_TREE, &[("src/One.two.luau", "return 1")]);
+		let src = root.join("src");
+		let mut project = Project::load(&root.join("default.project.json")).unwrap();
+		let vfs = Vfs::new(false);
+		let context = Meta::from_project(&project).context;
+		let read = |context: &Context| new_snapshot(&src, context, &vfs).unwrap().unwrap().children.remove(0);
+
+		let first = read(&context);
+		assert_eq!(first.name, "One.two");
+		assert!(!first.meta.keep_unknowns);
+		assert!(layout::read_layout(&src, &context, &vfs).unwrap().no_sidecars);
+		let sidecar = src.join("One.two.meta.json");
+		fs::write(&sidecar, r#"{"keepUnknowns":true}"#).unwrap();
+		assert!(read(&context).meta.keep_unknowns);
+		fs::rename(&sidecar, src.join("One.two.settings")).unwrap();
+		assert!(!read(&context).meta.keep_unknowns);
+
+		project.sync_rules = vec![
+			SyncRule::new(Middleware::ModuleScript).with_pattern("*.luau"),
+			SyncRule::new(Middleware::InstanceData).with_pattern("*.settings"),
+		];
+		let custom = Meta::from_project(&project).context;
+		assert!(!layout::read_layout(&src, &custom, &vfs).unwrap().no_sidecars);
+		assert!(read(&custom).meta.keep_unknowns);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn typed_listings_follow_file_symlinks_and_skip_dangling_links() {
+		use std::os::unix::fs::symlink;
+		let (_dir, root) = fixture(SRC_TREE, &[("src/Source.luau", "return 1")]);
+		symlink("Source.luau", root.join("src/Alias.luau")).unwrap();
+		symlink("Missing.luau", root.join("src/Dangling.luau")).unwrap();
+		let snapshot = snapshot_on_processor_stack(&root).unwrap().unwrap();
+		assert_eq!(
+			names(service(&snapshot)),
+			vec![
+				("Alias".into(), "ModuleScript".into()),
+				("Source".into(), "ModuleScript".into())
+			]
+		);
 	}
 
 	/// The incident: `init.client.luau` beside `init.luau` recursed until the
