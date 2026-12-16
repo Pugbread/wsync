@@ -836,8 +836,7 @@ async fn keep_studio_copies(state: &AppState, items: &[Item], workspace_dir: &Pa
 							return None;
 						}
 
-						let instance = tree.get_instance(item.instance)?;
-						let disk = Key::of(&instance.class, &instance.properties);
+						let disk = Key::in_tree(&tree, item.instance)?;
 
 						if item.studio.key.as_ref() == Some(&disk) {
 							return None;
@@ -1072,8 +1071,7 @@ fn decide(core: &Core, items: &[Item], base: Option<&BaseView>) -> Vec<Winner> {
 			let disk = if item.state == "missing-on-disk" {
 				None
 			} else {
-				tree.get_instance(item.instance)
-					.map(|instance| Key::of(&instance.class, &instance.properties))
+				Key::in_tree(&tree, item.instance)
 			};
 
 			let input = three_way::Input {

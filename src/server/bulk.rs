@@ -482,13 +482,28 @@ fn matching_sources(state: &AppState, claims: &HashMap<String, SourceClaim>) -> 
 	let tree = state.core.tree();
 	let source_key = ustr("Source");
 	for (reference, claim) in claims {
-		let Some(instance) = util::parse_ref(reference).ok().and_then(|id| tree.get_instance(id)) else {
+		let Ok(id) = util::parse_ref(reference) else {
+			continue;
+		};
+		let Some(instance) = tree.get_instance(id) else {
 			continue;
 		};
 		let Some(Variant::String(source)) = instance.properties.get(&source_key) else {
 			continue;
 		};
-		if source.len() as u64 == claim.bytes && format!("{:x}", Sha256::digest(source.as_bytes())) == claim.sha256 {
+		if source.len() as u64 != claim.bytes {
+			continue;
+		}
+		// Only use a comparison hash for a byte-exact manifest if the
+		// comparison cannot have normalized any line endings.
+		let digest = if source.contains('\r') {
+			format!("{:x}", Sha256::digest(source.as_bytes()))
+		} else if let Some(hash) = tree.script_hash(id) {
+			hash
+		} else {
+			continue;
+		};
+		if digest == claim.sha256 {
 			matches.insert(reference.clone(), source.as_bytes().to_vec());
 		}
 	}

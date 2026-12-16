@@ -127,6 +127,7 @@ struct Pending {
 	class: String,
 	file: Option<PathBuf>,
 	tree_source: Option<String>,
+	tree_hash: Option<String>,
 }
 
 fn collect(core: &Core, backlog: &Value) -> DaemonSide {
@@ -200,6 +201,7 @@ fn collect(core: &Core, backlog: &Value) -> DaemonSide {
 					fs_path: relative_path(&tree, id, &workspace_dir),
 					class: instance.class.to_string(),
 					file,
+					tree_hash: tree_source.as_ref().and_then(|_| tree.cached_script_hash(id)),
 					tree_source,
 				});
 			}
@@ -294,7 +296,11 @@ fn collect(core: &Core, backlog: &Value) -> DaemonSide {
 							.filter(|tree| tree.as_str() != text.as_ref())
 							.map(|tree| tree.len() as u64);
 
-						("file", Some((text.len() as u64, sha256_hex(&text))), stale)
+						let hash = script
+							.tree_hash
+							.filter(|_| stale.is_none())
+							.unwrap_or_else(|| sha256_hex(&text));
+						("file", Some((text.len() as u64, hash)), stale)
 					}
 					Err(err) => {
 						if file.exists() {
@@ -305,9 +311,9 @@ fn collect(core: &Core, backlog: &Value) -> DaemonSide {
 					}
 				},
 				None => {
-					let text = script.tree_source.clone().unwrap_or_default();
-
-					("generated", Some((text.len() as u64, sha256_hex(&text))), None)
+					let text = script.tree_source.unwrap_or_default();
+					let hash = script.tree_hash.unwrap_or_else(|| sha256_hex(&text));
+					("generated", Some((text.len() as u64, hash)), None)
 				}
 			};
 
