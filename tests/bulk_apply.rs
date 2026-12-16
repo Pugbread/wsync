@@ -639,3 +639,302 @@ async fn prune_removes_only_completed_transfers_by_age_and_count() {
 
 	plugin.abort();
 }
+
+/// Same fenced transfer on either side of capability negotiation. Include
+/// an empty source and one that crosses the legacy chunk boundary.
+async fn exercise_source_pull(
+	count: usize,
+	batch_sources: bool,
+	delay: Duration,
+	lag: Duration,
+	corrupt: bool,
+) -> (usize, Duration) {
+	let daemon = start_daemon(None);
+	let hello = child_ref_in(&daemon, "ReplicatedStorage", "Hello").await.unwrap();
+	let root = service_ref(&daemon, "ReplicatedStorage").await.unwrap();
+	let mut children = Vec::new();
+	let mut sources = HashMap::new();
+	let mut expected = Vec::new();
+	for index in 0..count {
+		let (name, key) = if index == 0 {
+			("Hello".to_owned(), hello.clone())
+		} else {
+			(format!("Mod{index}"), format!("{index:032x}"))
+		};
+		let text = match index {
+			1 => String::new(),
+			2 => "x".repeat(65537),
+			3..=8 => "z".repeat(65536),
+			_ => format!("-- {}\nreturn {index}\n", "m".repeat(3000)),
+		};
+		children.push(script_node(&key, &name, "ModuleScript"));
+		expected.push((format!("{name}.luau"), text.clone()));
+		sources.insert(key, text.into_bytes());
+	}
+	let subtree = json!({
+		"id": root, "name": "ReplicatedStorage", "class": "ReplicatedStorage",
+		"properties": {}, "children": children, "sources": source_claims(&sources),
+	});
+	let plugin = spawn_fake_plugin(
+		&daemon,
+		"source-transfer",
+		FakePluginScript {
+			subtrees: HashMap::from([(root, subtree)]),
+			batch_sources,
+			source_read_delay: delay,
+			source_reply_lag: lag,
+			corrupt: if corrupt {
+				HashSet::from([hello.clone()])
+			} else {
+				HashSet::new()
+			},
+			sources,
+			..FakePluginScript::default()
+		},
+	)
+	.await;
+	let start = std::time::Instant::now();
+	let receipt = commit_hello_update(&daemon, &hello, "source-pull").await;
+	let elapsed = start.elapsed();
+	let calls = plugin.events().iter().filter(|event| *event == "source_read").count();
+	if corrupt {
+		assert_eq!(receipt["ok"], false);
+		assert!(
+			receipt["error"].as_str().unwrap().contains("SHA-256 mismatch"),
+			"{receipt}"
+		);
+		assert_eq!(
+			fs::read_to_string(daemon.src_dir().join("Hello.luau")).unwrap(),
+			"return \"hello\"\n"
+		);
+		assert!(!daemon.src_dir().join("Mod1.luau").exists());
+	} else {
+		assert_eq!(receipt["ok"], true, "receipt: {receipt}");
+		for (name, text) in expected {
+			assert_eq!(fs::read_to_string(daemon.src_dir().join(name)).unwrap(), text);
+		}
+	}
+	(calls, elapsed)
+}
+
+#[tokio::test]
+async fn grouped_sources_keep_limits_verify_hashes_and_fall_back_for_large_files() {
+	let (calls, _) = exercise_source_pull(192, true, Duration::ZERO, Duration::ZERO, false).await;
+	assert!((6..=10).contains(&calls), "unexpected request count: {calls}");
+	let (calls, _) = exercise_source_pull(2, true, Duration::ZERO, Duration::ZERO, true).await;
+	assert_eq!(calls, 1, "corruption must abort without retrying consumed captures");
+}
+
+#[tokio::test]
+#[ignore = "loopback comparison of complete legacy and grouped transfers"]
+async fn measure_fenced_source_pull() {
+	for delay in [Duration::ZERO, Duration::from_millis(3)] {
+		for batch in [false, true] {
+			let (calls, elapsed) = exercise_source_pull(512, batch, delay, Duration::ZERO, false).await;
+			eprintln!("512 scripts, per-request delay {delay:?}, batch {batch}: {calls} source reads in {elapsed:?}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn current_manifest_skips_only_byte_identical_sources() {
+	let daemon = start_daemon(None);
+	let unchanged = grow_second_module(&daemon).await;
+	let hello = child_ref_in(&daemon, "ReplicatedStorage", "Hello").await.unwrap();
+	let root = service_ref(&daemon, "ReplicatedStorage").await.unwrap();
+	// The changed script has exactly the same byte length as the tree copy.
+	let sources = HashMap::from([
+		(hello.clone(), b"return \"world\"\n".to_vec()),
+		(unchanged.clone(), b"return \"mod-a\"\n".to_vec()),
+	]);
+	let subtree = json!({
+		"id": root, "name": "ReplicatedStorage", "class": "ReplicatedStorage", "properties": {},
+		"children": [script_node(&hello, "Hello", "ModuleScript"), script_node(&unchanged, "ModA", "ModuleScript")],
+		"sources": source_claims(&sources),
+	});
+	let plugin = spawn_fake_plugin(
+		&daemon,
+		"exact-source-reuse",
+		FakePluginScript {
+			subtrees: HashMap::from([(root, subtree)]),
+			batch_sources: true,
+			// No plugin byte store for ModA. Its current manifest must suffice.
+			sources: HashMap::from([(hello.clone(), sources[&hello].clone())]),
+			..FakePluginScript::default()
+		},
+	)
+	.await;
+	let receipt = commit_hello_update(&daemon, &hello, "identical-source").await;
+	assert_eq!(receipt["ok"], true, "{receipt}");
+	assert_eq!(fs::read(daemon.src_dir().join("Hello.luau")).unwrap(), sources[&hello]);
+	assert_eq!(
+		fs::read(daemon.src_dir().join("ModA.luau")).unwrap(),
+		sources[&unchanged]
+	);
+	assert_eq!(plugin.events().iter().filter(|op| *op == "source_read").count(), 1);
+}
+
+#[tokio::test]
+async fn malformed_batched_sources_never_reach_the_live_root_or_retry_a_consumed_capture() {
+	use common::{spawn_cli_plugin, CliAnswer};
+	use std::sync::Arc;
+
+	for (case, why) in [
+		("absent", "missing parts"),
+		("short", "1 parts for 2 scripts"),
+		("order", "out-of-order ref"),
+		("size", "contradicts"),
+		("eof", "incomplete source"),
+		("invalid", "invalid base64"),
+	] {
+		let daemon = start_daemon(None);
+		let hello = child_ref_in(&daemon, "ReplicatedStorage", "Hello").await.unwrap();
+		let root = service_ref(&daemon, "ReplicatedStorage").await.unwrap();
+		let sources = HashMap::from([(hello.clone(), vec![b'a']), (EXTRA_REF.to_owned(), vec![b'a'])]);
+		let subtree = json!({
+			"id": root, "name": "ReplicatedStorage", "class": "ReplicatedStorage", "properties": {},
+			"children": [script_node(&hello, "Hello", "ModuleScript"), script_node(EXTRA_REF, "Other", "ModuleScript")],
+			"sources": source_claims(&sources)
+		});
+		let journal = spawn_cli_plugin(
+			&daemon,
+			"incomplete-batch",
+			Arc::new(move |op, args| match op {
+				"read_subtree" => CliAnswer::Value(json!({"snapshot":subtree, "sourceReadBatch":1})),
+				"source_read" => {
+					let mut parts: Vec<_> = args["entries"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.map(|request| json!({"ref": request["ref"], "data": "YQ==", "totalBytes": 1, "eof": true}))
+						.collect();
+					assert_eq!(parts.len(), 2);
+					match case {
+						"absent" => return CliAnswer::Value(json!({})),
+						"short" => parts.truncate(1),
+						"order" => parts.reverse(),
+						"size" => parts[1]["totalBytes"] = json!(2),
+						"eof" => parts[1]["eof"] = json!(false),
+						"invalid" => parts[1]["data"] = json!("!!!!"),
+						_ => unreachable!(),
+					}
+					CliAnswer::Value(json!({"parts": parts}))
+				}
+				_ => CliAnswer::Failure("UNKNOWN_OP", "unexpected operation"),
+			}),
+		);
+		let receipt = commit_hello_update(&daemon, &hello, case).await;
+		assert_eq!(receipt["ok"], false, "{case}: {receipt}");
+		assert!(receipt["error"].as_str().unwrap().contains(why), "{case}: {receipt}");
+		assert_eq!(
+			fs::read_to_string(daemon.src_dir().join("Hello.luau")).unwrap(),
+			"return \"hello\"\n"
+		);
+		assert!(!daemon.src_dir().join("Other.luau").exists());
+		assert_eq!(
+			journal
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|(op, _)| op == "source_read")
+				.count(),
+			1
+		);
+	}
+}
+
+#[tokio::test]
+#[ignore = "loopback comparison with an optional simulated response transit delay"]
+async fn measure_fenced_source_pipeline() {
+	for lag in [Duration::ZERO, Duration::from_millis(3), Duration::from_millis(15)] {
+		let (calls, elapsed) = exercise_source_pull(512, true, Duration::ZERO, lag, false).await;
+		eprintln!("512 scripts, response lag {lag:?}: {calls} source reads in {elapsed:?}");
+	}
+}
+
+#[tokio::test]
+async fn independent_groups_can_complete_out_of_order_with_at_most_three_outstanding() {
+	use base64::Engine;
+	use common::{connect_client, wait_for_frame, WsClient};
+	use futures_util::SinkExt;
+	use tokio_tungstenite::tungstenite::Message;
+
+	async fn reply(socket: &mut WsClient, id: &Value, value: Value) {
+		let response = json!({"type": "response", "request_id": id, "ok": true, "value": value});
+		socket.send(Message::Text(response.to_string())).await.unwrap();
+	}
+
+	let daemon = start_daemon(None);
+	let hello = child_ref_in(&daemon, "ReplicatedStorage", "Hello").await.unwrap();
+	let root = service_ref(&daemon, "ReplicatedStorage").await.unwrap();
+	let mut children = Vec::new();
+	let mut sources = HashMap::new();
+	for i in 0..256 {
+		let (name, key) = if i == 0 {
+			("Hello".to_owned(), hello.clone())
+		} else {
+			(format!("Mod{i}"), format!("{i:032x}"))
+		};
+		children.push(script_node(&key, &name, "ModuleScript"));
+		sources.insert(key, format!("return {i:03}\n").into_bytes());
+	}
+	let subtree = json!({
+		"id": root, "name": "ReplicatedStorage", "class": "ReplicatedStorage", "properties": {},
+		"children": children, "sources": source_claims(&sources)
+	});
+	let (mut socket, _) = connect_client(&daemon, "plugin", "slow-first-batch").await;
+	let peer = async {
+		let is_request = |frame: &Value| frame["type"] == "request";
+		let timeout = Duration::from_secs(4);
+		let request = wait_for_frame(&mut socket, timeout, is_request).await.unwrap();
+		assert_eq!(request["op"], "read_subtree");
+		reply(
+			&mut socket,
+			&request["request_id"],
+			json!({"snapshot":subtree, "sourceReadBatch":1}),
+		)
+		.await;
+
+		let mut pending = Vec::new();
+		for group in 0..4 {
+			let frame = wait_for_frame(&mut socket, timeout, is_request)
+				.await
+				.expect("expected pipelined reads");
+			assert_eq!(frame["op"], "source_read");
+			let entries = frame["args"]["entries"].as_array().unwrap();
+			assert_eq!(entries.len(), 64);
+			let mut parts = Vec::new();
+			for entry in entries {
+				let key = entry["ref"].as_str().unwrap();
+				let bytes = sources.remove(key).expect("unknown or duplicate ref");
+				let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+				parts.push(json!({"ref":key, "data":data, "totalBytes":bytes.len(), "eof":true}));
+			}
+			pending.push((frame["request_id"].clone(), json!({"parts":parts})));
+			if group == 2 {
+				assert!(wait_for_frame(&mut socket, Duration::from_millis(40), is_request)
+					.await
+					.is_none());
+				let (id, value) = pending.pop().unwrap();
+				reply(&mut socket, &id, value).await;
+			}
+		}
+		assert!(sources.is_empty());
+		while let Some((id, value)) = pending.pop() {
+			reply(&mut socket, &id, value).await;
+		}
+	};
+	let (receipt, ()) = tokio::join!(commit_hello_update(&daemon, &hello, "out-of-order"), peer);
+	assert_eq!(receipt["ok"], true, "{receipt}");
+	for i in 0..256 {
+		let path = if i == 0 {
+			"Hello.luau".to_owned()
+		} else {
+			format!("Mod{i}.luau")
+		};
+		assert_eq!(
+			fs::read_to_string(daemon.src_dir().join(path)).unwrap(),
+			format!("return {i:03}\n")
+		);
+	}
+}

@@ -27,6 +27,7 @@ local Remote = require(WSync.Remote)
 
 local Http = require(script.Parent.Http)
 local Hex = require(script.Parent.Hex)
+local Inbox = require(script.Parent.Inbox)
 local Error = require(script.Parent.Error)
 
 local PROTOCOL = 1
@@ -37,7 +38,6 @@ local HEARTBEAT_INTERVAL = 2
 local HEARTBEAT_TIMEOUT = 8
 local BACKOFF_START = 1
 local BACKOFF_MAX = 30
-local QUEUE_POLL = 0.05
 
 --------------------------------------------------------------------------------
 -- Ref codecs (wire hex <-> Core buffer)
@@ -50,9 +50,11 @@ local function decodeSnapshot(pod: { [string]: any }): Types.Snapshot?
 		return nil
 	end
 
-	local children = {}
+	-- The decoder owns this fresh JSON array. Reuse its storage for
+	-- converted children instead of growing another array at every node.
+	local children = pod.children or {}
 
-	for index, child in pod.children or {} do
+	for index, child in children do
 		local decoded = decodeSnapshot(child)
 
 		if not decoded then
@@ -247,7 +249,7 @@ function WebSocket.new(host: string, port: number, https: boolean, scope: string
 	self.__connected = false
 	self.__client = nil
 	self.__connections = {}
-	self.__queue = {}
+	self.__queue = Inbox.new()
 	self.__details = nil
 	self.__detailsFingerprint = nil
 	self.__fatalError = nil
@@ -317,11 +319,15 @@ end
 
 --- Interface: fetch a full or subtree snapshot. Protocol v1 serves snapshots
 --- over HTTP (`GET /snapshot?ref=<hex>`, JSON — Design §5.2), not the socket.
-function WebSocket:getSnapshot(instance: Types.Ref?): Promise.TypedPromise<Types.AddedSnapshot>
+--- Old daemons ignore the optional query and still return a complete tree.
+function WebSocket:getSnapshot(instance: Types.Ref?, pairingOnly: boolean?): Promise.TypedPromise<Types.AddedSnapshot>
 	Log.trace("Client request: snapshot")
 
 	local ref = instance and Hex.encode(instance) or Hex.ZERO
 	local url = self:getHttpUrl(`snapshot?ref={ref}`)
+	if pairingOnly then
+		url ..= "&pairing=true"
+	end
 
 	return Http.getJson(url):andThen(function(response)
 		local snapshot = decodeSnapshot(response:decode())
@@ -338,9 +344,13 @@ end
 --- Blocks while the internal queue is empty and drives reconnection (with the
 --- visible countdown) whenever the socket dropped retryably.
 function WebSocket:read(): Promise.TypedPromise<Types.Message?>
-	return Promise.new(function(resolve, reject)
+	return Promise.new(function(resolve, reject, onCancel)
+		local reader = coroutine.running()
+		onCancel(function()
+			Inbox.cancel(self.__queue, reader)
+		end)
 		while self.__alive do
-			local message = table.remove(self.__queue, 1)
+			local message = Inbox.pop(self.__queue)
 
 			if message then
 				return resolve(message)
@@ -360,7 +370,7 @@ function WebSocket:read(): Promise.TypedPromise<Types.Message?>
 				continue
 			end
 
-			task.wait(QUEUE_POLL)
+			Inbox.wait(self.__queue)
 		end
 
 		-- Transport destroyed — resolve empty so Core's loop can exit cleanly
@@ -413,7 +423,7 @@ function WebSocket:destroy()
 
 	self.__alive = false
 	self:__teardown()
-	table.clear(self.__queue)
+	Inbox.clear(self.__queue)
 end
 
 --------------------------------------------------------------------------------
@@ -458,6 +468,7 @@ function WebSocket:__teardown()
 	local client = self.__client
 	self.__client = nil
 	self.__connected = false
+	Inbox.wake(self.__queue)
 
 	if client then
 		-- Close() has been observed to block for a very long time; isolate it
@@ -475,7 +486,7 @@ function WebSocket:__teardown()
 end
 
 function WebSocket:__enqueue(message: Types.Message)
-	table.insert(self.__queue, message)
+	Inbox.push(self.__queue, message)
 end
 
 --- Force a full re-init through Core: enqueue a typed `Disconnect` and drop
@@ -618,11 +629,7 @@ function WebSocket:__handleRequest(frame: { [string]: any })
 		return
 	end
 
-	if
-		frame.op == "transaction_begin"
-		or frame.op == "transaction_finish"
-		or frame.op == "sync_barrier"
-	then
+	if frame.op == "transaction_begin" or frame.op == "transaction_finish" or frame.op == "sync_barrier" then
 		self:__enqueue({ DispatchRequest = frame } :: any)
 		return
 	end
@@ -720,12 +727,14 @@ function WebSocket:__connect(): Promise.Promise
 
 		local function resolveHello(frame)
 			helloFrame = frame
+			Inbox.wake(self.__queue)
 		end
 
 		table.insert(
 			self.__connections,
 			client.Opened:Connect(function()
 				opened = true
+				Inbox.wake(self.__queue)
 			end)
 		)
 
@@ -734,6 +743,7 @@ function WebSocket:__connect(): Promise.Promise
 			client.Error:Connect(function(code, message)
 				openError = `{tostring(code)}: {tostring(message)}`
 				closed = true
+				Inbox.wake(self.__queue)
 			end)
 		)
 
@@ -741,6 +751,7 @@ function WebSocket:__connect(): Promise.Promise
 			self.__connections,
 			client.Closed:Connect(function()
 				closed = true
+				Inbox.wake(self.__queue)
 
 				if self.__client == client and self.__connected then
 					Log.debug("WebSocket closed by the server")
@@ -753,6 +764,9 @@ function WebSocket:__connect(): Promise.Promise
 		table.insert(
 			self.__connections,
 			client.MessageReceived:Connect(function(payload)
+				if self.__client ~= client then
+					return
+				end
 				local text = if typeof(payload) == "buffer" then buffer.tostring(payload) else payload
 
 				if type(text) ~= "string" or text == "" then
@@ -778,10 +792,13 @@ function WebSocket:__connect(): Promise.Promise
 
 		local openDeadline = os.clock() + OPEN_TIMEOUT
 
-		while not opened and not closed and self.__alive and os.clock() < openDeadline do
-			task.wait(QUEUE_POLL)
+		while not opened and not closed and self.__client == client and self.__alive and os.clock() < openDeadline do
+			Inbox.wait(self.__queue, openDeadline)
 		end
 
+		if self.__client ~= client or not self.__alive then
+			return reject(Error.new(Error.NotConnected))
+		end
 		if not opened or closed then
 			self:__teardown()
 			return reject(Error.new(Error.OpenFailed, openError or "connection refused or timed out"))
@@ -803,8 +820,15 @@ function WebSocket:__connect(): Promise.Promise
 
 		local helloDeadline = os.clock() + HANDSHAKE_TIMEOUT
 
-		while not helloFrame and not closed and not self.__fatalError and self.__alive and os.clock() < helloDeadline do
-			task.wait(QUEUE_POLL)
+		while
+			not helloFrame
+			and not closed
+			and self.__client == client
+			and not self.__fatalError
+			and self.__alive
+			and os.clock() < helloDeadline
+		do
+			Inbox.wait(self.__queue, helloDeadline)
 		end
 
 		if self.__fatalError then
@@ -812,7 +836,10 @@ function WebSocket:__connect(): Promise.Promise
 			return reject(self.__fatalError)
 		end
 
-		if not helloFrame then
+		if self.__client ~= client or not self.__alive then
+			return reject(Error.new(Error.NotConnected))
+		end
+		if not helloFrame or closed then
 			self:__teardown()
 			return reject(
 				Error.new(Error.HandshakeFailed, closed and (openError or "connection closed") or "timed out")
@@ -924,7 +951,7 @@ function WebSocket:__reconnect(): (boolean, Error.Error?)
 
 		-- A queued Disconnect (fatal shutdown or session change) must reach
 		-- Core before we keep spinning
-		if self.__fatalError or #self.__queue > 0 then
+		if self.__fatalError or not Inbox.isEmpty(self.__queue) then
 			return true
 		end
 

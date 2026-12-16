@@ -89,8 +89,33 @@ pub struct FileOutcome {
 pub fn write_all(workspace_dir: &Path, docs: &GeneratedDocs, preserve: Preserve) -> Result<Vec<FileOutcome>> {
 	let mut outcomes = Vec::with_capacity(DocFile::ALL.len());
 
+	// Rojo scope: a team repository. A doc file the team tracks in git is
+	// theirs and is left alone; every file written is excluded from git
+	// locally so it can never be committed by accident
+	let rojo = crate::project::rojo_compat() && crate::core::helpers::rojo::in_git(workspace_dir);
+
 	for file in DocFile::ALL {
 		let path = workspace_dir.join(file.relative_path());
+
+		if rojo {
+			if crate::core::helpers::rojo::git_tracked(workspace_dir, Path::new(file.relative_path())) {
+				outcomes.push(FileOutcome {
+					file,
+					path,
+					status: WriteStatus::Skipped(String::from("tracked by the team's git; Rojo scope never edits it")),
+				});
+
+				continue;
+			}
+
+			let pattern = match file {
+				DocFile::CodexConfig => ".codex/",
+				_ => file.relative_path(),
+			};
+
+			crate::core::helpers::rojo::exclude_locally(workspace_dir, &[pattern]);
+		}
+
 		let existing = read_existing(&path)?;
 
 		// A `Regenerate` refresh rebuilds the markdown from scratch, but the

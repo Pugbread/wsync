@@ -6,6 +6,7 @@ local Components = App.Components
 local Fusion = require(WSync.Packages.Fusion)
 
 local Types = require(WSync.Types)
+local SyncScope = require(WSync.SyncScope)
 local Assets = require(App.Assets)
 local Theme = require(App.Theme)
 
@@ -28,6 +29,9 @@ local peek = Fusion.peek
 -- The passive disk-review line (Design §7.0): amber, matching the warn accent
 -- rather than the error red — informational, never blocking
 local REVIEW_COLOR = Color3.fromRGB(235, 175, 70)
+
+-- The "[ROJO IDENTIFIED]" line (Rojo's own red)
+local ROJO_COLOR = Color3.fromRGB(225, 56, 53)
 
 type Props = {
 	App: { [string]: any },
@@ -75,6 +79,7 @@ return function(props: Props): { Instance }
 	return {
 		List {},
 		Box {
+			LayoutOrder = 1,
 			Size = UDim2.new(1, 0, 0, Theme.CompSizeY.Large * 1.5),
 			[Children] = {
 				Padding {},
@@ -121,11 +126,25 @@ return function(props: Props): { Instance }
 				},
 			},
 		},
+		-- Rojo scope: a team's Rojo repository, synced one way like Rojo
+		Text {
+			LayoutOrder = 2,
+			Size = UDim2.fromScale(1, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Text = "[ROJO IDENTIFIED] one-way · disk → Studio · edit the files, not Studio",
+			Visible = SyncScope.isRojo(),
+			Font = Theme.Fonts.Bold,
+			Color = ROJO_COLOR,
+			TextSize = Theme.TextSize.Small,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Right,
+		},
 		-- Passive disk-review indicator (Design §7.0, code scope): one amber
 		-- line under the sync ticker while disk changes await review in the
 		-- desktop app. Invisible (and skipped by the list layout) when the
 		-- review set is empty; nothing here blocks or prompts.
 		Text {
+			LayoutOrder = 3,
 			Size = UDim2.fromScale(1, 0),
 			AutomaticSize = Enum.AutomaticSize.Y,
 			Text = Computed(function(use)
@@ -140,6 +159,7 @@ return function(props: Props): { Instance }
 			TextXAlignment = Enum.TextXAlignment.Right,
 		},
 		Container {
+			LayoutOrder = 4,
 			Size = UDim2.fromScale(1, 0),
 			[Children] = {
 				List {

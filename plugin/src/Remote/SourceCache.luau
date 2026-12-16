@@ -27,6 +27,7 @@ export type Entry = {
 
 export type Cache = {
 	ttl: number,
+	oldest: number,
 	entries: { [string]: Entry },
 }
 
@@ -39,29 +40,44 @@ export type ReadResult = {
 function SourceCache.new(ttlSeconds: number?): Cache
 	return {
 		ttl = ttlSeconds or SourceCache.TTL_SECONDS,
+		oldest = math.huge,
 		entries = {},
 	}
 end
 
 --- Drop every entry idle for longer than the TTL.
 function SourceCache.sweep(cache: Cache, now: number)
+	-- A subtree can capture thousands of scripts at the same timestamp.
+	-- A touch, replacement or removal can leave the bound too early,
+	-- never too late. Only examine all entries when one could expire.
+	if now - cache.oldest <= cache.ttl then
+		return
+	end
+
+	local oldest = math.huge
 	for key, entry in cache.entries do
 		if now - entry.touchedAt > cache.ttl then
 			cache.entries[key] = nil
+		else
+			oldest = math.min(oldest, entry.touchedAt)
 		end
 	end
+	cache.oldest = oldest
 end
 
 --- Capture (or re-capture) the bytes served for `key`. Overwrites any
 --- previous capture — a new capture starts a new transfer.
-function SourceCache.capture(cache: Cache, key: string, bytes: string, sha256: string, now: number)
+function SourceCache.capture(cache: Cache, key: string, bytes: string, sha256: string, now: number): Entry
 	SourceCache.sweep(cache, now)
 
-	cache.entries[key] = {
+	local entry = {
 		bytes = bytes,
 		sha256 = sha256,
 		touchedAt = now,
 	}
+	cache.entries[key] = entry
+	cache.oldest = math.min(cache.oldest, now)
+	return entry
 end
 
 --- The live entry for `key`, with its TTL refreshed — or nil when it never
@@ -76,6 +92,7 @@ function SourceCache.get(cache: Cache, key: string, now: number): Entry?
 	end
 
 	entry.touchedAt = now
+	cache.oldest = math.min(cache.oldest, now)
 
 	return entry
 end
@@ -112,6 +129,7 @@ end
 
 function SourceCache.clear(cache: Cache)
 	table.clear(cache.entries)
+	cache.oldest = math.huge
 end
 
 return SourceCache

@@ -19,15 +19,18 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use serde_json::{json, Map, Value};
 use std::{
-	fs,
-	io::BufWriter,
+	fmt, fs,
+	io::{BufWriter, Read},
 	path::{Path, PathBuf},
 	process,
 };
 
 use crate::{
 	cli::client::{path_arg, print_json, Client, Targeting},
-	cli::live::transfer::{self, human_size, sha256_hex},
+	cli::live::{
+		studio_process::StudioProcesses,
+		transfer::{self, human_size, sha256_hex},
+	},
 	ext::PathExt,
 	wsync_info,
 };
@@ -561,7 +564,9 @@ fn verify_png(encoded: &[u8], width: u32, height: u32, pixels: &[u8]) -> Result<
 // the wsync CLI runs on the same machine as Studio, it reads that PNG straight
 // off disk — no pixels over the socket, no permission wall. The trigger goes to
 // the Studio this connection targets, so with several Studios open the right
-// one shoots; the file is correlated by the trigger→ack window.
+// one shoots. Every Studio writes into the same directory, though, so a file
+// only counts when that Studio wrote it (the writer pid in its name, see
+// `studio_process`) and it holds the kind of media that was asked for.
 
 /// Where Roblox writes CaptureService screenshots (`wob-<N>` PNGs). Overridable
 /// with `WSYNC_TMP_CAPTURE_DIR` for tests and non-standard installs.
@@ -606,6 +611,57 @@ fn wob_files(dir: &std::path::Path) -> Vec<(std::ffi::OsString, std::time::Syste
 	}
 
 	out
+}
+
+/// What a capture file holds, read from its signature. The engine gives every
+/// file the same `wob-` name shape, so a screenshot and a clip are told apart
+/// only by their bytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Media {
+	Png,
+	Mp4,
+}
+
+impl Media {
+	/// `None` for anything that is neither a PNG nor an MP4
+	fn of(bytes: &[u8]) -> Option<Self> {
+		if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+			Some(Self::Png)
+		} else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+			// `ftyp` at offset 4 is the MP4 signature
+			Some(Self::Mp4)
+		} else {
+			None
+		}
+	}
+
+	/// The media at `path`, from its first bytes; `None` while the engine has
+	/// not written enough of it to tell
+	fn of_file(path: &Path) -> Option<Self> {
+		let mut head = Vec::with_capacity(12);
+
+		fs::File::open(path)
+			.and_then(|file| file.take(12).read_to_end(&mut head))
+			.ok()?;
+
+		Self::of(&head)
+	}
+
+	pub(crate) fn extension(self) -> &'static str {
+		match self {
+			Media::Png => "png",
+			Media::Mp4 => "mp4",
+		}
+	}
+}
+
+impl fmt::Display for Media {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(match self {
+			Media::Png => "PNG",
+			Media::Mp4 => "MP4",
+		})
+	}
 }
 
 /// Decode a PNG's header and return its dimensions (proves it is a real PNG).
@@ -676,6 +732,8 @@ pub(crate) fn capture_via_screenshot_file(
 		);
 	}
 
+	let mut studio = StudioProcesses::behind(client)?;
+
 	// Snapshot existing frames so we can tell which one this capture writes
 	let before: std::collections::HashSet<std::ffi::OsString> =
 		wob_files(&dir).into_iter().map(|(name, _)| name).collect();
@@ -692,20 +750,22 @@ pub(crate) fn capture_via_screenshot_file(
 	let file = loop {
 		let mut fresh: Vec<(std::ffi::OsString, std::time::SystemTime)> = wob_files(&dir)
 			.into_iter()
-			.filter(|(name, _)| !before.contains(name))
+			.filter(|(name, _)| !before.contains(name) && studio.wrote(name))
+			// A clip this Studio is recording lands here too
+			.filter(|(name, _)| Media::of_file(&dir.join(name)) == Some(Media::Png))
 			.collect();
 
 		if !fresh.is_empty() {
-			// If more than one appeared (another Studio shot at the same
-			// instant), the newest is ours — we just triggered it
-			fresh.sort_by_key(|(_, mtime)| *mtime);
+			// Several only when this same Studio took other screenshots
+			// meanwhile; the newest is the one closest to the ack
+			fresh.sort_by_key(|(name, mtime)| (*mtime, name.clone()));
 
 			break dir.join(&fresh.last().expect("non-empty").0);
 		}
 
 		if std::time::Instant::now() >= deadline {
 			bail!(
-				"Studio acked the screenshot but no new PNG appeared in {} — Roblox's capture directory or `wob-` naming may have changed in this Studio version",
+				"Studio acked the screenshot but no new PNG from {studio} appeared in {} — Roblox's capture directory or `wob-` naming may have changed in this Studio version",
 				dir.to_string()
 			);
 		}
@@ -719,7 +779,8 @@ pub(crate) fn capture_via_screenshot_file(
 
 	let sha = write_verified_png_bytes(&output, &bytes, width, height)?;
 
-	// The frame is ours and now safely copied out — drop the engine's temp file
+	// The frame is this Studio's and now safely copied out — drop the engine's
+	// temp file (never another Studio's, which that Studio may still need)
 	fs::remove_file(&file).ok();
 
 	Ok(json!({
@@ -765,6 +826,9 @@ pub(crate) fn capture_video_file(
 		);
 	}
 
+	let mut studio = StudioProcesses::behind(client)?;
+	let source = studio.to_string();
+
 	let before: std::collections::HashSet<std::ffi::OsString> =
 		wob_files(&dir).into_iter().map(|(name, _)| name).collect();
 
@@ -782,7 +846,7 @@ pub(crate) fn capture_video_file(
 
 			while !stop.load(std::sync::atomic::Ordering::Relaxed) {
 				for (name, _) in wob_files(&dir) {
-					if before.contains(&name) {
+					if before.contains(&name) || !studio.wrote(&name) {
 						continue;
 					}
 
@@ -801,6 +865,12 @@ pub(crate) fn capture_video_file(
 					// Stable for two ticks and big enough to be a real clip
 					if entry.1 == 2 && length > 1024 {
 						if let Ok(bytes) = fs::read(&path) {
+							// A screenshot this Studio takes meanwhile lands
+							// here too
+							if Media::of(&bytes) != Some(Media::Mp4) {
+								continue;
+							}
+
 							let mut best = best.lock().expect("capture poller lock");
 
 							if best.as_ref().is_none_or(|current| current.len() < bytes.len()) {
@@ -826,17 +896,11 @@ pub(crate) fn capture_video_file(
 	poller.join().ok();
 
 	let ack = ack?;
-	let bytes = best
-		.lock()
-		.expect("capture poller lock")
-		.take()
-		.context("Studio recorded the clip but no video file appeared in Roblox's capture directory — the temp directory or `wob-` naming may have changed in this Studio version")?;
-
-	// `ftyp` at offset 4 is the MP4 signature; a clip that never got a video
-	// track (what recording from the edit DataModel produces) is far too small
-	if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
-		bail!("The captured file is not an MP4 — Studio may have written an unusable clip");
-	}
+	let bytes = best.lock().expect("capture poller lock").take().with_context(|| {
+		format!(
+			"Studio recorded the clip but no MP4 from {source} appeared in Roblox's capture directory — the temp directory or `wob-` naming may have changed in this Studio version"
+		)
+	})?;
 
 	fs::write(&output, &bytes).with_context(|| format!("Failed to write {}", output.to_string()))?;
 
@@ -855,31 +919,42 @@ pub(crate) fn capture_video_file(
 /// The bytes cannot come back through the run's record stream, so the runtime
 /// only announces each one and the engine leaves the file in Roblox's capture
 /// directory — which it then deletes a few seconds later. This polls that
-/// directory for the whole run, taking a copy of each new file once it stops
-/// growing (the only visible sign the encoder finished), and hands them out in
-/// arrival order as the records name them. Captures are serialized runtime-side,
-/// so that order is the same order the playscript asked in.
+/// directory for the whole run, taking a copy of each new file the run's Studio
+/// wrote once it stops growing (the only visible sign the encoder finished),
+/// and hands each kind of media out in arrival order as the records name it.
+/// Captures are serialized runtime-side, so that order is the same order the
+/// playscript asked in; other Studios' files never enter it.
 pub(crate) struct MediaCollector {
 	stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-	found: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
+	found: Collected,
 	handle: Option<std::thread::JoinHandle<()>>,
 	dir: PathBuf,
+	/// Whose files are collected, for the messages
+	source: String,
 }
 
+/// The collected files in arrival order, each with the media its bytes hold
+type Collected = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(Media, Vec<u8>)>>>;
+
 impl MediaCollector {
-	/// Starts polling. `None` when this platform has no known capture
-	/// directory — the run still works, the media is simply not collected.
-	pub(crate) fn start() -> Option<Self> {
-		let dir = roblox_tmp_capture_dir()?;
+	/// Starts polling for the files of the Studio behind `client`. Fails when
+	/// this platform has no capture directory or that Studio cannot be found —
+	/// the run still works, the media is simply not collected.
+	pub(crate) fn start(client: &Client) -> Result<Self> {
+		let dir = roblox_tmp_capture_dir().context("This platform has no known Roblox capture directory")?;
 
 		if !dir.is_dir() {
-			return None;
+			bail!("Roblox's capture directory does not exist at {}", dir.to_string());
 		}
 
 		let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let found = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
 		let before: std::collections::HashSet<std::ffi::OsString> =
 			wob_files(&dir).into_iter().map(|(name, _)| name).collect();
+
+		// Resolved after the snapshot, so a file written meanwhile still counts
+		let mut studio = StudioProcesses::behind(client)?;
+		let source = studio.to_string();
 
 		let handle = {
 			let (dir, stop, found) = (dir.clone(), stop.clone(), found.clone());
@@ -891,7 +966,7 @@ impl MediaCollector {
 
 				while !stop.load(std::sync::atomic::Ordering::Relaxed) {
 					for (name, _) in wob_files(&dir) {
-						if before.contains(&name) || taken.contains(&name) {
+						if before.contains(&name) || taken.contains(&name) || !studio.wrote(&name) {
 							continue;
 						}
 
@@ -910,7 +985,12 @@ impl MediaCollector {
 						if entry.1 == 2 && length > 512 {
 							if let Ok(bytes) = fs::read(&path) {
 								taken.insert(name);
-								found.lock().expect("media collector lock").push_back(bytes);
+
+								// Neither a screenshot nor a clip: no record
+								// could ever claim it under the right name
+								if let Some(media) = Media::of(&bytes) {
+									found.lock().expect("media collector lock").push_back((media, bytes));
+								}
 							}
 						}
 					}
@@ -920,26 +1000,37 @@ impl MediaCollector {
 			})
 		};
 
-		Some(Self {
+		Ok(Self {
 			stop,
 			found,
 			handle: Some(handle),
 			dir,
+			source,
 		})
 	}
 
-	/// Writes the next collected file as `<name>.<extension>` under `dir`.
-	/// Waits briefly: the record can beat the encoder's last flush.
-	pub(crate) fn save_next(&self, dir: &Path, name: &str, extension: &str) -> Result<PathBuf> {
+	/// Writes the next collected `media` file as `<name>.<extension>` under
+	/// `dir`. A file of the other kind is passed over and stays queued for the
+	/// record that asks for it. Waits briefly: the record can beat the
+	/// encoder's last flush.
+	pub(crate) fn save_next(&self, dir: &Path, name: &str, media: Media) -> Result<PathBuf> {
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
 
 		let bytes = loop {
-			if let Some(bytes) = self.found.lock().expect("media collector lock").pop_front() {
-				break bytes;
+			{
+				let mut found = self.found.lock().expect("media collector lock");
+
+				if let Some(at) = found.iter().position(|(kind, _)| *kind == media) {
+					break found.remove(at).expect("the position is in range").1;
+				}
 			}
 
 			if std::time::Instant::now() >= deadline {
-				bail!("no capture file appeared for `{name}` in {}", self.dir.to_string());
+				bail!(
+					"no {media} from {} appeared for `{name}` in {}",
+					self.source,
+					self.dir.to_string()
+				);
 			}
 
 			std::thread::sleep(std::time::Duration::from_millis(100));
@@ -948,7 +1039,7 @@ impl MediaCollector {
 		fs::create_dir_all(dir)
 			.with_context(|| format!("Failed to create the capture directory {}", dir.to_string()))?;
 
-		let output = dir.join(format!("{name}.{extension}"));
+		let output = dir.join(format!("{name}.{}", media.extension()));
 
 		fs::write(&output, &bytes).with_context(|| format!("Failed to write {}", output.to_string()))?;
 
@@ -1085,6 +1176,19 @@ mod tests {
 		assert!(insert_region(&mut Map::new(), Some("0,0,100")).is_err());
 		assert!(insert_region(&mut Map::new(), Some("0,0,100,0")).is_err());
 		assert!(insert_region(&mut Map::new(), Some("-1,0,100,100")).is_err());
+	}
+
+	#[test]
+	fn media_is_told_by_its_signature() {
+		assert_eq!(Media::of(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Some(Media::Png));
+		assert_eq!(Media::of(b"\0\0\0\x18ftypisom\0\0\x02\0"), Some(Media::Mp4));
+
+		// Too short to carry a brand after `ftyp`, a torn signature, or
+		// something else entirely
+		assert_eq!(Media::of(b"\0\0\0\x18ftyp"), None);
+		assert_eq!(Media::of(b"\x89PNG"), None);
+		assert_eq!(Media::of(b"GIF89a\0\0\0\0\0\0"), None);
+		assert_eq!(Media::of(b""), None);
 	}
 
 	#[test]

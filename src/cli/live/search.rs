@@ -74,9 +74,9 @@ pub struct Query {
 
 impl Query {
 	pub fn main(self) -> Result<()> {
-		let _ = self.raw; // JSON is already the default; clap guards conflicting formats.
-					// `--limit` is range-checked by the parser, so an out-of-range value
-					// never reaches the network (query.json: CLI-side limit validation)
+		// JSON is the default. Clap checks --raw conflicts and the --limit
+		// range before this command connects to the daemon.
+		let _ = self.raw;
 		let client = Client::connect(&self.targeting)?;
 
 		let args = json!({

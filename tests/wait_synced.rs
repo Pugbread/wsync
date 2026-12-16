@@ -110,6 +110,15 @@ async fn the_barrier_is_answered_only_after_the_sync_frames_of_earlier_disk_edit
 	let pending = pending(&daemon).await;
 
 	assert_eq!(pending["plugin"]["tracked"], true);
+
+	// The plugin's socket address, which the CLI traces back to the Studio
+	// process when it attributes capture files
+	let peer: std::net::SocketAddr = pending["plugin"]["peer"]
+		.as_str()
+		.and_then(|peer| peer.parse().ok())
+		.unwrap_or_else(|| panic!("the plugin's peer address must be reported: {pending}"));
+
+	assert!(peer.ip().is_loopback(), "{pending}");
 	assert_eq!(pending["unconfirmedChanges"], 0, "{pending}");
 	assert_eq!(pending["queuedChanges"], 0, "{pending}");
 

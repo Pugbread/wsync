@@ -7,11 +7,9 @@
 //! each stage in order and then asking the plugin a question whose answer can
 //! only come back after everything before it was applied:
 //!
-//! 1. **Watcher.** The debouncer holds a raw event for its debounce window
-//!    and emits it in a flush pass, forwarding straight into the processor
-//!    channel. The barrier waits for a *completed* pass that started at least
-//!    the debounce window (plus a small OS-delivery grace) after it began, so
-//!    every write finished before the barrier is past the debouncer.
+//! 1. **Watcher.** Give the OS a delivery grace, then require either an
+//!    empty debouncer with its handler finished or a completed pass covering
+//!    the cutoff. Both paths wait for the write window to release held events.
 //! 2. **Processor.** A fence drains every event already handed over and
 //!    answers once each resulting change set is on the core queue.
 //! 3. **Queue.** The plugin listener's delivery accounting (see
@@ -38,7 +36,6 @@ use crate::{
 	constants::{WAIT_SYNCED_DEFAULT_TIMEOUT_MS, WAIT_SYNCED_MAX_TIMEOUT_MS, WATCHER_DELIVERY_SLACK},
 	core::queue::FlowMark,
 	server::{bulk, ws::frames::codes, AppState},
-	vfs::debouncer::DEBOUNCE_TIMEOUT,
 };
 
 /// How often a waiting stage re-checks its condition
@@ -159,22 +156,12 @@ pub async fn run_barrier(state: &AppState, deadline: Instant) -> Result<BarrierO
 	let queue = core.queue();
 	let suppressed_before = core.vfs().suppressed_events();
 
-	// 1. Watcher: a completed flush pass that began after every raw event
-	// from before `started` had aged past the debounce window
-	let flushed_through = started + WATCHER_DELIVERY_SLACK + DEBOUNCE_TIMEOUT;
-
-	loop {
-		// Events held while a sync write was in progress count as not yet
-		// delivered: they reach the processor once that write window closes
-		let held = core.vfs().held_events();
-
-		match core.vfs().last_flush() {
-			Some(pass) if pass >= flushed_through && held == 0 => break,
-			// No debouncing watcher (virtual VFS): the window alone bounds it
-			None if Instant::now() >= flushed_through && held == 0 => break,
-			_ => {}
-		}
-
+	// 1. Give pre-barrier writes their full OS delivery window. An idle
+	// watcher has nothing left to debounce at the end of that window.
+	let cutoff = started + WATCHER_DELIVERY_SLACK;
+	tokio::time::sleep(remaining(cutoff.min(deadline))).await;
+	let vfs = core.vfs();
+	while !vfs.delivered_through(cutoff) {
 		if Instant::now() >= deadline {
 			return Err(BarrierFailure::timeout(
 				Stage::Watcher,
@@ -311,6 +298,10 @@ pub fn pending_json(state: &AppState) -> Value {
 			"connected": plugin.is_some(),
 			"name": plugin.as_ref().map(|(name, _)| name.clone()),
 			"transport": plugin.as_ref().map(|(_, transport)| *transport),
+			// The address the WS plugin connected from: the CLI resolves the
+			// Studio process that owns it, to tell that Studio's capture files
+			// from any other Studio's
+			"peer": state.ws.plugin_peer().map(|peer| peer.to_string()),
 			// Only the WS transport carries the accounting below
 			"tracked": mark.is_some(),
 		},

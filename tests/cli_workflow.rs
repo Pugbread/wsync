@@ -671,6 +671,27 @@ fn idempotency_replays_without_repeating_side_effects() {
 // plan — read-only, offline
 // ---------------------------------------------------------------------------
 
+/// `--project` is accepted like on every live command, and the planned
+/// command keeps it
+#[test]
+fn plan_carries_project_into_the_planned_command() {
+	let sandbox = CliSandbox::new();
+
+	let output = sandbox.run(&["plan", "rm", "--path", "Workspace/OldPart", "--project", "my game"]);
+
+	assert!(
+		output.status.success(),
+		"plan rm --project failed: {}",
+		cli_stderr(&output)
+	);
+
+	let plan = cli_json(&output);
+	let command = plan["executeCommand"].as_str().unwrap();
+
+	assert!(command.starts_with("wsync rm --path"), "{command}");
+	assert!(command.ends_with("--project 'my game'"), "{command}");
+}
+
 #[test]
 fn plan_prints_the_documented_shape_without_connecting() {
 	let sandbox = CliSandbox::new();

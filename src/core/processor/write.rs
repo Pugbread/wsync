@@ -1,7 +1,10 @@
 use anyhow::{anyhow, bail, Context as AnyhowContext, Result};
 use log::{debug, error, trace, warn};
 use path_clean::PathClean;
-use rbx_dom_weak::{types::Ref, HashMapExt, Instance, Ustr, UstrMap};
+use rbx_dom_weak::{
+	types::{Ref, Variant},
+	ustr, HashMapExt, Instance, Ustr, UstrMap,
+};
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -9,6 +12,7 @@ use crate::{
 	core::{
 		helpers::{
 			reshape::{self, Reshape},
+			rojo,
 			syncback::{rename_path, serialize_properties, validate_properties, verify_name, verify_path},
 		},
 		meta::{Meta, NodePath, Source, SourceEntry, SourceKind},
@@ -22,6 +26,7 @@ use crate::{
 		dir, stack_position, Middleware, MAX_MODEL_DEPTH, SNAPSHOT_STACK_BUDGET,
 	},
 	project::{Project, ProjectNode},
+	util,
 	vfs::Vfs,
 	Properties,
 };
@@ -82,6 +87,19 @@ impl Nesting {
 	}
 }
 
+/// What an instance's disk form is, for the Rojo scope messages that explain
+/// why a Studio change stays in Studio
+fn describe_source(meta: &Meta) -> String {
+	match meta.source.get() {
+		SourceKind::Path(path) => format!("({})", path.display()),
+		SourceKind::Project(name, path, _, _) => format!(
+			"({name}, declared in {} without $path; Rojo scope never edits the project file)",
+			path.display()
+		),
+		SourceKind::None => String::from("(part of a model file)"),
+	}
+}
+
 pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Result<()> {
 	trace!("Adding {:?} with parent {:?}", snapshot.id, snapshot.parent);
 
@@ -118,6 +136,19 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 		return Ok(());
 	}
 
+	// Rojo scope writes only into folders and script files (see
+	// `helpers::rojo`): anything added under a model file, a data module or a
+	// project node without `$path` stays in Studio
+	if parent_meta.context.scope().is_rojo() && !rojo::writable_source(&parent_meta) {
+		warn!(
+			"Not writing {} ({}) to disk: its parent {} is not a folder or script file, and Rojo scope only writes those",
+			snapshot.name,
+			snapshot.class,
+			describe_source(&parent_meta)
+		);
+		return Ok(());
+	}
+
 	snapshot.properties = validate_properties(snapshot.properties, filter);
 
 	fn locate_instance_data(is_dir: bool, path: &Path, snapshot: &Snapshot, parent_meta: &Meta) -> Result<PathBuf> {
@@ -142,7 +173,9 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 
 		// Properties always ride along: for a `Script` the middleware consumes
 		// RunContext and encodes it in the file suffix
-		if let Some(middleware) = Middleware::from_class(&snapshot.class, Some(&mut properties)) {
+		if let Some(middleware) =
+			Middleware::from_class_in(&parent_meta.context, &snapshot.class, Some(&mut properties))
+		{
 			let mut file_path = parent_meta
 				.context
 				.sync_rules_of_type(&middleware, true)
@@ -180,12 +213,16 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 
 			// Leftover properties the file cannot carry (attributes, tags,
 			// RunContext.Plugin) go to the data sidecar in every scope —
-			// `write_data` writes nothing when there is nothing left
+			// `write_data` writes nothing when there is nothing left. Rojo
+			// scope's leftover is at most a RunContext, written Rojo's way
 			{
 				let data_path = locate_instance_data(has_children, path, snapshot, parent_meta)?;
 
 				if filter.matches_path(&data_path) {
 					filter_warn!(snapshot.id, &data_path);
+				} else if parent_meta.context.scope().is_rojo() {
+					let data_path = rojo::write_meta(&data_path, &properties, vfs)?;
+					meta.source.set_data(data_path);
 				} else {
 					let data_path = data::write_data(true, &snapshot.class, properties, &data_path, &meta, vfs)?;
 					meta.source.set_data(data_path);
@@ -205,7 +242,8 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 
 			meta.set_source(Source::directory(path));
 
-			{
+			// A Rojo folder is just the directory
+			if !parent_meta.context.scope().is_rojo() {
 				let data_path = locate_instance_data(true, path, snapshot, parent_meta)?;
 
 				if filter.matches_path(&data_path) {
@@ -239,6 +277,32 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 				snapshot.name, snapshot.class
 			);
 			return Ok(parent_meta.source.clone());
+		}
+
+		// Rojo scope: the name must already be a file name Rojo accepts (no
+		// `originalName` sanitizing — Rojo cannot read it back), the class
+		// must have a Rojo file form, and only what that form carries is
+		// written or remembered (see `helpers::rojo`)
+		if parent_meta.context.scope().is_rojo() {
+			if let Some(reason) = rojo::invalid_file_name(&snapshot.name) {
+				warn!(
+					"Not writing {} ({}) to disk: {reason}; Rojo scope never renames an instance to fit",
+					snapshot.name, snapshot.class
+				);
+				return Ok(parent_meta.source.clone());
+			}
+
+			if util::is_script(&snapshot.class)
+				&& Middleware::from_class_in(&parent_meta.context, &snapshot.class, None).is_none()
+			{
+				warn!(
+					"Not writing {} ({}) to disk: with emitLegacyScripts off, Rojo has no file form for it",
+					snapshot.name, snapshot.class
+				);
+				return Ok(parent_meta.source.clone());
+			}
+
+			snapshot.properties = rojo::carried_properties(&snapshot.class, &snapshot.properties);
 		}
 
 		// Read once, not held: the reshape below reads the config again
@@ -327,13 +391,15 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 				tree.insert_instance_with_ref(snapshot, parent_id);
 			}
 		} else if let Some(mut meta) = write_instance(true, &mut path, &mut snapshot, parent_meta, vfs)? {
-			let snapshot = snapshot.with_meta(meta.clone());
+			// The tree consumes just this node. Move its descendants into the
+			// next level instead of cloning the entire subtree at each depth.
+			let id = snapshot.id;
+			let children = std::mem::take(&mut snapshot.children);
+			tree.insert_instance_with_ref(snapshot.with_meta(meta.clone()), parent_id);
 
-			tree.insert_instance_with_ref(snapshot.clone(), parent_id);
-
-			for mut child in snapshot.children {
-				child.properties = validate_properties(child.properties.clone(), meta.context.syncback_filter());
-				add_non_project_instances(snapshot.id, &path, child, &mut meta, tree, vfs, nesting.child())?;
+			for mut child in children {
+				child.properties = validate_properties(child.properties, meta.context.syncback_filter());
+				add_non_project_instances(id, &path, child, &mut meta, tree, vfs, nesting.child())?;
 			}
 		}
 
@@ -379,12 +445,13 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			.with_context(&parent_meta.context)
 			.with_source(source);
 
-		snapshot.meta = meta;
-		tree.insert_instance_with_ref(snapshot.clone(), parent_id);
+		let name = snapshot.name.clone();
+		let children = std::mem::take(&mut snapshot.children);
+		tree.insert_instance_with_ref(snapshot.with_meta(meta), parent_id);
 
-		let filter = snapshot.meta.context.syncback_filter();
+		let filter = parent_meta.context.syncback_filter();
 
-		for mut child in snapshot.children {
+		for mut child in children {
 			child.properties = validate_properties(child.properties, filter);
 			add_project_instances(
 				parent_id,
@@ -398,7 +465,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			)?;
 		}
 
-		parent_node.tree.insert(snapshot.name, node);
+		parent_node.tree.insert(name, node);
 
 		Ok(())
 	}
@@ -494,6 +561,20 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			filter_warn!(snapshot.id);
 			return Ok(());
 		}
+
+		// Rojo scope: an instance inside a model file, a data module or a
+		// value keeps its Studio edit in Studio (see `helpers::rojo`)
+		let meta = tree.get_meta(snapshot.id).unwrap();
+
+		if context.scope().is_rojo() && !rojo::writable_source(meta) {
+			debug!(
+				"Not writing the Studio edit of {} ({}) to disk: {} is not a folder or script file",
+				instance.name,
+				instance.class,
+				describe_source(meta)
+			);
+			return Ok(());
+		}
 	} else {
 		warn!("Attempted to update instance that doesn't exist: {:?}", snapshot.id);
 		return Ok(());
@@ -534,10 +615,32 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 		}
 
 		let mut properties = validate_properties(properties, filter);
+		let rojo = meta.context.scope().is_rojo();
+
+		// Rojo scope writes only what Rojo's files carry and remembers only
+		// that, so the tree keeps matching disk: every other property keeps
+		// its last value (from disk) instead of taking Studio's
+		let remembered = if rojo {
+			let carried = rojo::carried_properties(&instance.class, &properties);
+			let mut remembered = instance.properties.clone();
+
+			remembered.extend(carried.clone());
+			properties = carried;
+
+			// Nothing Rojo carries changed (an attribute edit, a toggle of
+			// `Enabled`): there is nothing to write
+			if instance.class.as_str() == "Folder" || properties.is_empty() {
+				return Ok(());
+			}
+
+			Some(remembered)
+		} else {
+			None
+		};
 
 		// Properties always ride along: for a `Script` the middleware consumes
 		// RunContext and encodes it in the file suffix
-		if let Some(middleware) = Middleware::from_class(&instance.class, Some(&mut properties)) {
+		if let Some(middleware) = Middleware::from_class_in(&meta.context, &instance.class, Some(&mut properties)) {
 			let new_path = {
 				let mut paths = meta
 					.context
@@ -572,13 +675,28 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			};
 
 			if let Some(file_path) = file_path {
-				let properties = middleware.write(properties.clone(), &file_path, vfs)?;
+				let mut written = properties.clone();
+
+				// A team file with CRLF line endings stays CRLF
+				if rojo {
+					if let Some(Variant::String(source)) = written.remove(&ustr("Source")) {
+						let existing = std::fs::read(&file_path).ok();
+						let source = rojo::match_line_endings(source, existing.as_deref());
+
+						written.insert(ustr("Source"), Variant::String(source));
+					}
+				}
+
+				let properties = middleware.write(written, &file_path, vfs)?;
 
 				// Leftovers the file cannot carry go to the data sidecar in
 				// every scope; `write_data` writes nothing for nothing
 				if let Some(data_path) = locate_instance_data(&instance.name, path, meta, vfs) {
 					if filter.matches_path(&data_path) {
 						filter_warn!(instance.referent(), &data_path);
+					} else if rojo {
+						let data_path = rojo::write_meta(&data_path, &properties, vfs)?;
+						meta.source.set_data(data_path)
 					} else {
 						let data_path = data::write_data(true, &instance.class, properties, &data_path, meta, vfs)?;
 						meta.source.set_data(data_path)
@@ -587,6 +705,8 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			} else {
 				error!("Failed to locate file for path {:?}", path.display());
 			}
+		} else if rojo {
+			// No Rojo file form: nothing to write
 		} else if let Some(data_path) = locate_instance_data(&instance.name, path, meta, vfs) {
 			if filter.matches_path(&data_path) {
 				filter_warn!(instance.referent(), &data_path);
@@ -596,7 +716,7 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			}
 		}
 
-		instance.properties = properties;
+		instance.properties = remembered.unwrap_or(properties);
 
 		Ok(())
 	}
@@ -606,7 +726,15 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			if let Some(mut name) = snapshot.name {
 				let original_name = meta.original_name.clone();
 
-				if !verify_name(&mut name, &mut meta) {
+				if meta.context.scope().is_rojo() {
+					if let Some(reason) = rojo::invalid_file_name(&name) {
+						warn!(
+							"Not renaming {} to {name} on disk: {reason}; Rojo scope never renames an instance to fit",
+							instance.name
+						);
+						return Ok(());
+					}
+				} else if !verify_name(&mut name, &mut meta) {
 					return Ok(());
 				}
 
@@ -685,6 +813,29 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 				// Currently Argon client does not update meta
 				unreachable!()
 			}
+		}
+		SourceKind::Project(_, _, node, _) if meta.context.scope().is_rojo() => {
+			// The team's project file is never edited: a rename stays in
+			// Studio, and only a `$path` node's script properties reach disk
+			if snapshot.name.is_some() {
+				warn!(
+					"Not renaming {} on disk: it is declared in the project file, which Rojo scope never edits",
+					instance.name
+				);
+			}
+
+			if let (Some(properties), Some(custom_path)) = (snapshot.properties, &node.path) {
+				let custom_path = meta
+					.source
+					.get()
+					.path()
+					.map(|project_path| project_path.with_file_name(custom_path.path()).clean())
+					.unwrap();
+
+				update_non_project_properties(&custom_path, properties, instance, &mut meta, vfs)?;
+			}
+
+			tree.update_meta(snapshot.id, meta);
 		}
 		SourceKind::Project(name, path, node, node_path) => {
 			let mut project = Project::load(&path)?;
@@ -782,6 +933,25 @@ pub fn apply_removal(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Result<()> {
 
 	let meta = tree.get_meta(id).unwrap().clone();
 
+	// Rojo scope deletes only folders, script files and their meta files.
+	// An instance the project file declares, or one inside a model file, a
+	// data module or a value, is deleted in Studio alone — the tree keeps it,
+	// so the next connect restores it from disk exactly as Rojo would
+	if meta.context.scope().is_rojo() {
+		let declared = matches!(meta.source.get(), SourceKind::Project(..));
+
+		if declared || !rojo::writable_source(&meta) {
+			warn!(
+				"Not deleting {} from disk: {} is not a folder or script file Rojo scope may remove",
+				tree.get_instance(id)
+					.map(|instance| instance.name.as_str())
+					.unwrap_or("?"),
+				describe_source(&meta)
+			);
+			return Ok(());
+		}
+	}
+
 	fn remove_non_project_instances(id: Ref, meta: &Meta, tree: &mut Tree, vfs: &Vfs) -> Result<()> {
 		let filter = meta.context.syncback_filter();
 
@@ -803,7 +973,13 @@ pub fn apply_removal(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Result<()> {
 		}
 
 		// Transform parent instance source from folder to file
-		// if it no longer has any children
+		// if it no longer has any children. Rojo scope keeps the folder
+		// form: `X/init.luau` is as valid to Rojo as `X.luau`, and renaming
+		// it would only churn the team's history
+
+		if meta.context.scope().is_rojo() {
+			return Ok(());
+		}
 
 		let parent = tree
 			.get_instance(id)

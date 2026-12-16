@@ -113,7 +113,8 @@ function LongPoll:unsubscribe(): Promise.Promise
 		end)
 end
 
-function LongPoll:getSnapshot(instance: Types.Ref?): Promise.TypedPromise<Types.AddedSnapshot>
+-- Legacy daemons always supply the complete tree, including for re-pairing.
+function LongPoll:getSnapshot(instance: Types.Ref?, _pairingOnly: boolean?): Promise.TypedPromise<Types.AddedSnapshot>
 	Log.trace("Client request: snapshot")
 
 	local url = self:getUrl("snapshot")

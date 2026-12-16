@@ -13,7 +13,6 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::{self, IsTerminal, Write};
 
 use crate::cli::client::Client;
@@ -43,7 +42,7 @@ pub fn human_size(bytes: u64) -> String {
 /// Hex SHA-256 of a byte buffer, the digest form every transfer op family
 /// advertises
 pub fn sha256_hex(bytes: &[u8]) -> String {
-	format!("{:x}", Sha256::digest(bytes))
+	crate::util::sha256_hex(bytes)
 }
 
 /// Terminal-only progress line. Every call rewrites one stderr line; `done`

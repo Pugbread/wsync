@@ -13,55 +13,40 @@ local Base64 = {}
 
 local ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-local CHARS: { [number]: string } = {}
-for index = 0, 63 do
-	CHARS[index] = ALPHABET:sub(index + 1, index + 1)
-end
-
+-- Each 12-bit half of a three-byte word maps to two ASCII bytes.
+-- Pack them little-endian for writeu16, avoiding a temporary string per
+-- triplet and a second pass to concatenate the output.
+local PAIRS: { [number]: number } = table.create(4096)
 local VALUES: { [number]: number } = {}
-for index = 0, 63 do
-	VALUES[string.byte(ALPHABET, index + 1)] = index
+for high = 0, 63 do
+	local first = string.byte(ALPHABET, high + 1)
+	VALUES[first] = high
+	for low = 0, 63 do
+		PAIRS[high * 64 + low] = first + 256 * string.byte(ALPHABET, low + 1)
+	end
 end
 
---- Encode a byte string as base64 (with `=` padding).
+--- Encode a byte string as base64 (with padding).
 function Base64.encode(input: string): string
 	local length = #input
-	local out = table.create(math.ceil(length / 3))
-	local pieces = 0
-
-	local wholeEnd = length - (length % 3)
-
+	local out = buffer.create(math.ceil(length / 3) * 4)
+	local wholeEnd = length - length % 3
+	local pos = 0
 	for offset = 1, wholeEnd, 3 do
-		local byte1, byte2, byte3 = string.byte(input, offset, offset + 2)
-		local word = byte1 * 65536 + byte2 * 256 + byte3
-
-		pieces += 1
-		out[pieces] = CHARS[math.floor(word / 262144)]
-			.. CHARS[math.floor(word / 4096) % 64]
-			.. CHARS[math.floor(word / 64) % 64]
-			.. CHARS[word % 64]
+		local a, b, c = string.byte(input, offset, offset + 2)
+		local word = a * 65536 + b * 256 + c
+		buffer.writeu16(out, pos, PAIRS[bit32.rshift(word, 12)])
+		buffer.writeu16(out, pos + 2, PAIRS[bit32.band(word, 4095)])
+		pos += 4
 	end
-
-	local remainder = length - wholeEnd
-
-	if remainder == 1 then
-		local byte1 = string.byte(input, length)
-		local word = byte1 * 65536
-
-		pieces += 1
-		out[pieces] = CHARS[math.floor(word / 262144)] .. CHARS[math.floor(word / 4096) % 64] .. "=="
-	elseif remainder == 2 then
-		local byte1, byte2 = string.byte(input, length - 1, length)
-		local word = byte1 * 65536 + byte2 * 256
-
-		pieces += 1
-		out[pieces] = CHARS[math.floor(word / 262144)]
-			.. CHARS[math.floor(word / 4096) % 64]
-			.. CHARS[math.floor(word / 64) % 64]
-			.. "="
+	if wholeEnd < length then
+		local a, b = string.byte(input, wholeEnd + 1, length)
+		local word = a * 65536 + (b or 0) * 256
+		buffer.writeu16(out, pos, PAIRS[bit32.rshift(word, 12)])
+		buffer.writeu8(out, pos + 2, if b then bit32.band(PAIRS[bit32.band(word, 4095)], 255) else 61)
+		buffer.writeu8(out, pos + 3, 61) -- '='
 	end
-
-	return table.concat(out)
+	return buffer.tostring(out)
 end
 
 --- Decode a base64 string (strict RFC 4648: standard alphabet, `=` padding,
@@ -83,8 +68,8 @@ function Base64.decode(input: string): string?
 		padding = if input:sub(length - 1, length - 1) == "=" then 2 else 1
 	end
 
-	local out = table.create(length / 4)
-	local pieces = 0
+	local out = buffer.create(length / 4 * 3 - padding)
+	local pos = 0
 	local dataEnd = length - (if padding > 0 then 4 else 0)
 
 	for offset = 1, dataEnd, 4 do
@@ -97,8 +82,10 @@ function Base64.decode(input: string): string?
 
 		local word = value1 * 262144 + value2 * 4096 + value3 * 64 + value4
 
-		pieces += 1
-		out[pieces] = string.char(math.floor(word / 65536), math.floor(word / 256) % 256, word % 256)
+		buffer.writeu8(out, pos, bit32.rshift(word, 16))
+		buffer.writeu8(out, pos + 1, bit32.rshift(word, 8))
+		buffer.writeu8(out, pos + 2, word)
+		pos += 3
 	end
 
 	if padding > 0 then
@@ -109,8 +96,6 @@ function Base64.decode(input: string): string?
 			return nil
 		end
 
-		pieces += 1
-
 		if padding == 2 then
 			-- One decoded byte: the low 4 bits of the second character must be
 			-- zero for a canonical encoding
@@ -118,7 +103,7 @@ function Base64.decode(input: string): string?
 				return nil
 			end
 
-			out[pieces] = string.char(value1 * 4 + math.floor(value2 / 16))
+			buffer.writeu8(out, pos, value1 * 4 + math.floor(value2 / 16))
 		else
 			local value3 = VALUES[byte3]
 
@@ -128,11 +113,12 @@ function Base64.decode(input: string): string?
 
 			local word = value1 * 262144 + value2 * 4096 + value3 * 64
 
-			out[pieces] = string.char(math.floor(word / 65536), math.floor(word / 256) % 256)
+			buffer.writeu8(out, pos, bit32.rshift(word, 16))
+			buffer.writeu8(out, pos + 1, bit32.rshift(word, 8))
 		end
 	end
 
-	return table.concat(out)
+	return buffer.tostring(out)
 end
 
 return Base64

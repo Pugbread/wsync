@@ -27,7 +27,6 @@ use log::trace;
 use rbx_dom_weak::{types::Variant, ustr};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, HashMap, HashSet},
@@ -69,7 +68,7 @@ fn normalize(text: &str) -> Cow<'_, str> {
 }
 
 fn sha256_hex(text: &str) -> String {
-	format!("{:x}", Sha256::digest(text.as_bytes()))
+	util::sha256_hex(text.as_bytes())
 }
 
 fn is_luau_file(path: &Path) -> bool {
@@ -127,6 +126,7 @@ struct Pending {
 	class: String,
 	file: Option<PathBuf>,
 	tree_source: Option<String>,
+	tree_hash: Option<String>,
 }
 
 fn collect(core: &Core, backlog: &Value) -> DaemonSide {
@@ -200,6 +200,7 @@ fn collect(core: &Core, backlog: &Value) -> DaemonSide {
 					fs_path: relative_path(&tree, id, &workspace_dir),
 					class: instance.class.to_string(),
 					file,
+					tree_hash: tree_source.as_ref().and_then(|_| tree.cached_script_hash(id)),
 					tree_source,
 				});
 			}
@@ -294,7 +295,11 @@ fn collect(core: &Core, backlog: &Value) -> DaemonSide {
 							.filter(|tree| tree.as_str() != text.as_ref())
 							.map(|tree| tree.len() as u64);
 
-						("file", Some((text.len() as u64, sha256_hex(&text))), stale)
+						let hash = script
+							.tree_hash
+							.filter(|_| stale.is_none())
+							.unwrap_or_else(|| sha256_hex(&text));
+						("file", Some((text.len() as u64, hash)), stale)
 					}
 					Err(err) => {
 						if file.exists() {
@@ -305,9 +310,9 @@ fn collect(core: &Core, backlog: &Value) -> DaemonSide {
 					}
 				},
 				None => {
-					let text = script.tree_source.clone().unwrap_or_default();
-
-					("generated", Some((text.len() as u64, sha256_hex(&text))), None)
+					let text = script.tree_source.unwrap_or_default();
+					let hash = script.tree_hash.unwrap_or_else(|| sha256_hex(&text));
+					("generated", Some((text.len() as u64, hash)), None)
 				}
 			};
 
@@ -441,11 +446,7 @@ fn op_failure(op: &str, err: bulk::PluginCallError) -> Json<Value> {
 /// Caps one category list (sorted by path, so reports are stable),
 /// remembering how many entries were cut
 fn bounded(mut list: Vec<Value>, key: &str, truncated: &mut Map<String, Value>) -> Value {
-	list.sort_by(|a, b| {
-		let path = |value: &Value| value.get("path").or_else(|| value.get("parent")).map(Value::to_string);
-
-		path(a).cmp(&path(b))
-	});
+	list.sort_by_cached_key(|value| value.get("path").or_else(|| value.get("parent")).map(Value::to_string));
 
 	if list.len() > VERIFY_LIST_LIMIT {
 		truncated.insert(key.to_owned(), json!(list.len() - VERIFY_LIST_LIMIT));
@@ -454,6 +455,14 @@ fn bounded(mut list: Vec<Value>, key: &str, truncated: &mut Map<String, Value>) 
 	} else {
 		Value::Array(list)
 	}
+}
+
+fn take_array(value: &mut Value, field: &str) -> Vec<Value> {
+	value
+		.get_mut(field)
+		.and_then(Value::as_array_mut)
+		.map(std::mem::take)
+		.unwrap_or_default()
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -495,19 +504,15 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 	let backlog = state.backlog.to_json();
 	let core = state.core.clone();
 
-	let side = match tokio::task::spawn_blocking(move || {
-		let side = collect(&core, &backlog);
-		let hazards = disk_hazards(&core);
-
-		(side, hazards)
-	})
-	.await
-	{
+	// These independent reads both drop their metadata locks before I/O.
+	let disk = core.clone();
+	let (side, hazards) = match tokio::try_join!(
+		tokio::task::spawn_blocking(move || collect(&core, &backlog)),
+		tokio::task::spawn_blocking(move || disk_hazards(&disk))
+	) {
 		Ok(side) => side,
 		Err(err) => return failure("INTERNAL_ERROR", format!("The daemon-side scan failed: {err}")),
 	};
-
-	let (side, hazards) = side;
 
 	// Studio: per-ref presence and source hashes
 	let mut checks = Vec::new();
@@ -540,10 +545,10 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 		}
 	}
 
-	let mut studio: HashMap<String, Value> = HashMap::new();
+	let mut studio: HashMap<String, Value> = HashMap::with_capacity(checks.len());
 
 	for entries in chunk(checks) {
-		let answer = match bulk::plugin_request(
+		let mut answer = match bulk::plugin_request(
 			&state,
 			"verify_sources",
 			json!({ "entries": entries }),
@@ -555,9 +560,9 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 			Err(err) => return op_failure("verify_sources", err),
 		};
 
-		for result in answer.get("results").and_then(Value::as_array).into_iter().flatten() {
-			if let Some(reference) = str_field(result, "ref") {
-				studio.insert(reference.to_owned(), result.clone());
+		for result in take_array(&mut answer, "results") {
+			if let Some(reference) = str_field(&result, "ref") {
+				studio.insert(reference.to_owned(), result);
 			}
 		}
 	}
@@ -567,33 +572,41 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 	let mut studio_duplicates = Vec::new();
 	let mut walk = json!({});
 	let mut offset = 0;
+	let mut token: Option<u64> = None;
+	let mut retry_live = false;
 
 	loop {
-		let answer = match bulk::plugin_request(
-			&state,
-			"verify_tree",
-			json!({ "roots": side.roots, "offset": offset, "limit": VERIFY_TREE_PAGE }),
-			VERIFY_OP_TIMEOUT_MS,
-		)
-		.await
-		{
+		let mut args = json!({ "roots": side.roots, "offset": offset, "limit": VERIFY_TREE_PAGE });
+		if let Some(id) = token {
+			args["pageToken"] = json!(id);
+		} else if offset == 0 && !retry_live {
+			// Older plugins ignore this hint and keep paging live.
+			args["snapshot"] = json!(true);
+		}
+
+		let mut answer = match bulk::plugin_request(&state, "verify_tree", args, VERIFY_OP_TIMEOUT_MS).await {
 			Ok(answer) => answer,
 			Err(err) => return op_failure("verify_tree", err),
 		};
 
-		let page = answer
-			.get("scripts")
-			.and_then(Value::as_array)
-			.cloned()
-			.unwrap_or_default();
-		let total = answer.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+		let received = answer.get("pageToken").and_then(Value::as_u64);
+		if token.is_some() && (token != received || answer.get("stalePage").and_then(Value::as_bool) == Some(true)) {
+			// An overlapping verify, expiration or reconnect replaced this
+			// walk. Discard every page and retry once with ordinary paging.
+			studio_scripts.clear();
+			offset = 0;
+			token = None;
+			retry_live = true;
+			continue;
+		}
+		if offset == 0 && !retry_live {
+			token = received;
+		}
 
+		let page = take_array(&mut answer, "scripts");
+		let total = answer.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
 		if offset == 0 {
-			studio_duplicates = answer
-				.get("duplicates")
-				.and_then(Value::as_array)
-				.cloned()
-				.unwrap_or_default();
+			studio_duplicates = take_array(&mut answer, "duplicates");
 			walk = json!({
 				"nodes": answer.get("nodes"),
 				"truncated": answer.get("truncated").and_then(Value::as_bool).unwrap_or(false),
@@ -602,13 +615,10 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 		}
 
 		let count = page.len();
-
 		offset += count;
 		studio_scripts.extend(page);
 
-		// A short page is the last one; the bound stops a plugin that keeps
-		// answering full pages past its own total
-		if count < VERIFY_TREE_PAGE || offset >= total || offset > total + VERIFY_TREE_PAGE {
+		if count < VERIFY_TREE_PAGE || offset >= total {
 			break;
 		}
 	}
@@ -698,9 +708,9 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 			continue;
 		}
 
-		// Full scope keeps Studio-only children under containers that keep
-		// unknowns; that is the projection working, not drift
-		if side.scope == "full"
+		// Full and Rojo scope keep Studio-only children under containers that
+		// keep unknowns; that is the projection working, not drift
+		if side.scope != "code"
 			&& str_field(script, "parentRef").is_some_and(|parent| side.keep_unknowns.contains(parent))
 		{
 			kept_studio_only += 1;
@@ -805,7 +815,7 @@ mod tests {
 	fn normalize_folds_crlf_like_the_engine() {
 		assert_eq!(normalize("a\r\nb\n"), "a\nb\n");
 		assert_eq!(normalize("plain\n"), "plain\n");
-		// A lone CR is left alone, exactly as `content::normalize_source`
+		// A lone CR is left alone, as in the conflict engine
 		assert_eq!(normalize("a\rb"), "a\rb");
 	}
 

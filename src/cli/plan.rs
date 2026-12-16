@@ -24,6 +24,11 @@ use crate::cli::client::{kind_of, path_arg};
 pub struct Plan {
 	#[command(subcommand)]
 	command: PlanCommand,
+
+	/// Project the planned command targets. The plan itself reads nothing;
+	/// the flag is carried into `executeCommand`
+	#[arg(long, global = true, value_name = "PATH")]
+	project: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -42,13 +47,21 @@ enum PlanCommand {
 
 impl Plan {
 	pub fn main(self) -> Result<()> {
-		let plan = match self.command {
+		let mut plan = match self.command {
 			PlanCommand::Set(command) => command.plan()?,
 			PlanCommand::New(command) => command.plan()?,
 			PlanCommand::Rm(command) => command.plan()?,
 			PlanCommand::Mv(command) => command.plan(),
 			PlanCommand::Resolve(command) => command.plan()?,
 		};
+
+		if let Some(project) = &self.project {
+			if let Some(command) = plan.get("executeCommand").and_then(Value::as_str) {
+				let command = format!("{command} --project {}", shell_quote(&project.to_string_lossy()));
+
+				plan["executeCommand"] = json!(command);
+			}
+		}
 
 		println!("{}", serde_json::to_string_pretty(&plan)?);
 

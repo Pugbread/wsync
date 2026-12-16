@@ -358,6 +358,7 @@ wsync plan resolve --path src/Client/UIController.client.luau --studio
 **Notes**
 
 - Does not mutate disk or Studio.
+- Accepts `--project <path>` like every live command; the plan reads nothing from it and carries it into `executeCommand`.
 - Returns `mutates`, `requires`, `risks`, and an `executeCommand` string.
 - Available as a dry-run explanation before a risky write; it is not a mandatory ritual before every mutation.
 - `plan set`, `plan new` and `plan rm` take the Studio path positionally or as `--path`, exactly like the commands they explain.
@@ -500,7 +501,7 @@ wsync playtest start --project . --queue 600 --wait --raw
 - `--identity game` is the default and runs through a temporary Script/LocalScript in the disposable playtest clone. Plugin identity is an explicit escape hatch in the plugin sandbox and cannot require game modules.
 - All runtime changes are temporary and never sync to disk or persist to edit mode. Play and Run DataModels are a separate environment and never reverse-sync. Run coordination is authenticated with the private job generation token. The start audit record includes script paths and SHA-256 hashes; the completion record includes the outcome and exit code.
 - `start` returns a lower-level asynchronous job. Use `--wait`, `playtest wait`, `status`, and `contexts` to synchronize with `server` and `client:N`; the low-level commands remain supported and unchanged.
-- Runtime copies communicate only with the edit-mode plugin through PluginConnectionService. They do not connect to localhost. `playtest capture --context client:N -o FILE` writes one PNG and `playtest clip --context client:N --seconds 1-30 -o FILE` writes one MP4; both take a PlayClient context only, because the PlayServer renders no viewport. A running experience cannot read a screenshot back into pixels, so the engine writes each frame into Roblox's capture directory and the local CLI copies it out and deletes it — no screenshot permission is requested and no artifact is uploaded from Studio.
+- Runtime copies communicate only with the edit-mode plugin through PluginConnectionService. They do not connect to localhost. `playtest capture --context client:N -o FILE` writes one PNG and `playtest clip --context client:N --seconds 1-30 -o FILE` writes one MP4; both take a PlayClient context only, because the PlayServer renders no viewport. A running experience cannot read a screenshot back into pixels, so the engine writes each frame into Roblox's capture directory and the local CLI copies it out and deletes it — no screenshot permission is requested and no artifact is uploaded from Studio. Every Studio on the machine writes into that one directory, so `capture`, `clip`, and the media a run collects take only files written by the Studio whose plugin holds this project's daemon connection (or by the multiplayer test server and clients it launched), and only files whose bytes are the media asked for: a PNG for a capture, an MP4 for a clip. Another project capturing at the same time is never mixed in, and its files are never deleted. Attribution relies on `lsof` and `ps`; on Windows any writer is still accepted.
 - playtest exec accepts exactly one of --source, --source-file or --stdin; --source-file - also reads stdin. Leading Luau comments are accepted inline. --timeout for exec is 1-60 seconds (other playtest operations have separate bounds).
 - playtest exec prints the runtime value/count result and exits nonzero when the submitted source fails, even if delivery succeeded. Earlier source mutations may have applied before that error.
 - Existing-job operations accept --job <ID>: status, contexts, wait, exec, logs, ui, input, capture, clip, stop, and request. A stale generation cannot select or mutate a newer runtime. Pin the job returned by start when coordinating multiple agents. start itself creates a new generation and rejects --job.
@@ -1630,7 +1631,7 @@ wsync new --project . --path Workspace --class Part --name Box --props '{"Anchor
 
 ### `wsync rm`
 
-Destroys a live Studio instance.
+Removes a live Studio instance.
 
 **Usage**
 
@@ -1647,7 +1648,7 @@ wsync rm --project . --path Workspace/Box
 
 **Notes**
 
-- Calls `:Destroy()` through the plugin and records the write in `writes.log`.
+- Unparents the instance through the plugin (`Parent = nil`, never `:Destroy()`) as its own change-history entry, so `wsync undo` brings it back; the write is recorded in `writes.log`.
 - Deletions that reach disk through syncback honor `move_to_bin`; force-overwrite and prune paths back removed trees up to `.wsync-backups/<timestamp>/` first.
 - The Studio path is positional or `--path` — every single-instance command takes both forms; passing both is accepted only when they name the same path.
 
@@ -1851,7 +1852,7 @@ wsync undo --project .
 **Notes**
 
 - Drives Studio's own undo stack — the same history as Ctrl+Z in Studio — so it can reverse the user's own edits, not only WSync's. Say what you are about to undo before you undo it.
-- A completed bulk disk-to-Studio pull is one recording, so one undo reverses the whole pull.
+- Every WSync write (`set`, `new`, `rm`, `mv`, the attribute and tag commands, `call`) is its own change-history entry, so one undo right after it reverses exactly that write. A completed bulk disk-to-Studio pull is one recording, so one undo reverses the whole pull.
 
 ---
 

@@ -588,12 +588,12 @@ impl Rm {
 			return Ok(());
 		}
 
-		let destroyed = field(&value, "path");
+		let removed = field(&value, "path");
 
 		wsync_info!(
-			"Destroyed {} {}",
+			"Removed {} {} (`wsync undo` brings it back)",
 			field(&value, "class").bold(),
-			if destroyed.is_empty() { path.as_str() } else { destroyed }.bold()
+			if removed.is_empty() { path.as_str() } else { removed }.bold()
 		);
 
 		Ok(())

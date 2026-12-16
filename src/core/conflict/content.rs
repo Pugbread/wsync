@@ -10,7 +10,6 @@
 
 use rbx_dom_weak::types::{Ref, Variant};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use crate::{
@@ -21,13 +20,7 @@ use crate::{
 pub type ContentHash = [u8; 32];
 
 pub fn hash_hex(hash: &ContentHash) -> String {
-	let mut hex = String::with_capacity(64);
-
-	for byte in hash {
-		hex.push_str(&format!("{byte:02x}"));
-	}
-
-	hex
+	util::digest_hex(hash)
 }
 
 /// One side's canonical content: everything the engine needs to decide,
@@ -47,39 +40,46 @@ impl ContentState {
 			.iter()
 			.filter(|(key, _)| key.as_str() != "ArgonEmpty")
 			.map(|(key, value)| {
-				let value = if key.as_str() == "Source" {
-					normalize_source(value)
-				} else {
-					value.clone()
+				// Serialize by reference. Most properties (including source
+				// with LF endings) need no temporary Variant or string copy.
+				let normalized;
+				let value = match value {
+					Variant::String(text) if key.as_str() == "Source" && text.contains('\r') => {
+						normalized = Variant::String(text.replace("\r\n", "\n"));
+						&normalized
+					}
+					_ => value,
 				};
-
 				(
 					key.as_str().to_owned(),
-					serde_json::to_value(&value).unwrap_or(Value::Null),
+					serde_json::to_value(value).unwrap_or(Value::Null),
 				)
 			})
 			.collect();
 
 		encoded.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-		let mut hasher = Sha256::new();
+		let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
 		hasher.update(class.as_bytes());
-		hasher.update([0]);
+		hasher.update(&[0]);
 		hasher.update(name.as_bytes());
-		hasher.update([0]);
+		hasher.update(&[0]);
 
+		let mut json = Vec::new();
 		for (key, value) in &encoded {
 			hasher.update(key.as_bytes());
-			hasher.update([0]);
-			hasher.update(value.to_string().as_bytes());
-			hasher.update([0]);
+			hasher.update(&[0]);
+			json.clear();
+			serde_json::to_writer(&mut json, value).expect("writing a JSON value into a byte vector");
+			hasher.update(&json);
+			hasher.update(&[0]);
 		}
 
 		Self {
 			name: name.to_owned(),
 			class: class.to_owned(),
 			properties: encoded,
-			hash: hasher.finalize().into(),
+			hash: hasher.finish().as_ref().try_into().expect("SHA-256 yields 32 bytes"),
 		}
 	}
 
@@ -118,13 +118,6 @@ impl ContentState {
 			Some(properties) => Self::new(name, class, properties),
 			None => Self::new(name, class, base_properties),
 		}
-	}
-}
-
-fn normalize_source(value: &Variant) -> Variant {
-	match value {
-		Variant::String(source) if source.contains('\r') => Variant::String(source.replace("\r\n", "\n")),
-		_ => value.clone(),
 	}
 }
 
@@ -209,9 +202,8 @@ pub fn capture_instance(tree: &Tree, id: Ref, workspace_dir: &Path) -> Option<Ca
 	})
 }
 
-/// Captures `id` and every descendant — the pre-state walk the FS path runs
-/// before `read::process_changes` mutates the tree, sized by the changed
-/// subtree rather than the project
+/// Preserve old instance paths under a renamed ancestor before the diff
+/// changes its name. Ordinary updates only need `capture_instance`.
 pub fn capture_subtree(tree: &Tree, id: Ref, workspace_dir: &Path) -> Vec<Captured> {
 	let mut captured = Vec::new();
 
@@ -221,7 +213,7 @@ pub fn capture_subtree(tree: &Tree, id: Ref, workspace_dir: &Path) -> Vec<Captur
 		}
 
 		if let Some(instance) = tree.get_instance(id) {
-			for child in instance.children().to_owned() {
+			for &child in instance.children() {
 				walk(tree, child, workspace_dir, captured);
 			}
 		}
@@ -252,6 +244,8 @@ pub fn subtree_refs(tree: &Tree, id: Ref) -> Vec<Ref> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use rbx_dom_weak::ustr;
+	use sha2::{Digest, Sha256};
 
 	/// On Windows the native separator is `\\`, which the backlog refuses
 	#[test]
@@ -264,5 +258,27 @@ mod tests {
 		assert_eq!(relative, "src/ReplicatedStorage/Config.luau");
 		assert!(crate::server::backlog::safe_rel_path(&relative));
 		assert_eq!(workspace.join(&relative), file);
+	}
+
+	#[test]
+	fn persisted_hash_matches_the_previous_json_and_separator_encoding() {
+		let mut properties = Properties::default();
+		properties.insert(ustr("Source"), Variant::String("return \"λ\"\r\n--\0".into()));
+		properties.insert(ustr("Disabled"), Variant::Bool(false));
+		properties.insert(ustr("ArgonEmpty"), Variant::Bool(true));
+		let state = ContentState::new("Hello", "Script", &properties);
+
+		let mut previous = Sha256::new();
+		previous.update(b"Script\0Hello\0");
+		for (property, value) in [
+			("Disabled", Variant::Bool(false)),
+			("Source", Variant::String("return \"λ\"\n--\0".into())),
+		] {
+			previous.update(property.as_bytes());
+			previous.update([0]);
+			previous.update(serde_json::to_value(value).unwrap().to_string().as_bytes());
+			previous.update([0]);
+		}
+		assert_eq!(hash_hex(&state.hash), format!("{:x}", previous.finalize()));
 	}
 }

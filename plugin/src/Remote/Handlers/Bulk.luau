@@ -27,7 +27,7 @@ local WSync = script:FindFirstAncestor("WSync")
 
 local Log = require(WSync.Log)
 local SyncScope = require(WSync.SyncScope)
-local Sha256 = require(WSync.Lib.Sha256)
+local SourceHash = require(WSync.Remote.SourceHash)
 local Base64 = require(WSync.Lib.Base64)
 local Hex = require(WSync.Transport.Hex)
 local generateRef = require(WSync.Helpers.generateRef)
@@ -49,13 +49,15 @@ export type Session = {
 	shouldSyncProperties: (instance: Instance) -> boolean,
 	-- The exclusion rule (SyncScope: `AvoidSync` / `--!ignoresync`),
 	-- injected for the same reason
-	isExcluded: (instance: Instance) -> boolean,
+	isExcluded: (instance: Instance) -> (boolean, string?),
 }
 
 local Bulk = {}
 
 Bulk.LIMITS = {
 	sourceReadMaxLen = 65536,
+	sourceReadMaxParts = 64,
+	sourceReadBatchBytes = 256 * 1024,
 	subtreeMaxNodes = 20000,
 	sourceTtlSeconds = SourceCache.TTL_SECONDS,
 }
@@ -63,6 +65,7 @@ Bulk.LIMITS = {
 local SKIP_SOURCE: { [string]: boolean } = { Source = true }
 
 local session: Session? = nil
+local epoch = 0
 local cache = SourceCache.new()
 
 -- Transfer-local minted refs for untracked instances, stable across repeated
@@ -70,16 +73,26 @@ local cache = SourceCache.new()
 local mintedInstances: { [string]: Instance } = {}
 local mintedRefs: { [Instance]: string } = {}
 local mintedTouched: { [string]: number } = {}
+local oldestMint = math.huge
 
 --------------------------------------------------------------------------------
 -- Session + registry lifecycle
 --------------------------------------------------------------------------------
 
 local function clearTransferState()
+	epoch += 1
 	SourceCache.clear(cache)
+	SourceHash.clear()
+	oldestMint = math.huge
 	table.clear(mintedInstances)
 	table.clear(mintedRefs)
 	table.clear(mintedTouched)
+end
+
+--- Also changes when the transport drops before Core detaches. A paged
+--- verify is only valid on the connection that requested its first page.
+function Bulk.transferEpoch(): number
+	return epoch
 end
 
 --- Core wires the active session in after the processor hydrates.
@@ -107,6 +120,11 @@ function Bulk.onTransportDisconnect()
 end
 
 local function sweepMinted(now: number)
+	if now - oldestMint <= SourceCache.TTL_SECONDS then
+		return
+	end
+
+	oldestMint = math.huge
 	for refHex, touched in mintedTouched do
 		if now - touched > SourceCache.TTL_SECONDS then
 			local instance = mintedInstances[refHex]
@@ -117,6 +135,8 @@ local function sweepMinted(now: number)
 
 			mintedInstances[refHex] = nil
 			mintedTouched[refHex] = nil
+		else
+			oldestMint = math.min(oldestMint, touched)
 		end
 	end
 end
@@ -197,6 +217,7 @@ local function refHexFor(activeSession: Session, instance: Instance, now: number
 	mintedInstances[refHex] = instance
 	mintedRefs[instance] = refHex
 	mintedTouched[refHex] = now
+	oldestMint = math.min(oldestMint, now)
 
 	return refHex
 end
@@ -222,16 +243,22 @@ end
 
 --- Capture a script's current source into the cache: these exact bytes (and
 --- their SHA-256) are what the manifest reports and `source_read` serves.
-local function captureSource(instance: Instance, refHex: string, now: number): SourceCache.Entry
-	local ok, source = pcall(readScriptSource, instance)
-
-	if not ok or type(source) ~= "string" then
-		error(Error.new(Error.PLUGIN_ERROR, `failed to read the source of '{instance.Name}'`), 0)
+local function captureSource(
+	instance: Instance,
+	refHex: string,
+	now: number,
+	inspectedSource: string?
+): SourceCache.Entry
+	local source = inspectedSource
+	if source == nil then
+		local ok, current = pcall(readScriptSource, instance)
+		if not ok or type(current) ~= "string" then
+			error(Error.new(Error.PLUGIN_ERROR, `failed to read the source of '{instance.Name}'`), 0)
+		end
+		source = current
 	end
 
-	SourceCache.capture(cache, refHex, source, Sha256.hash(source), now)
-
-	return SourceCache.get(cache, refHex, now) :: SourceCache.Entry
+	return SourceCache.capture(cache, refHex, source, SourceHash.hex(instance, source), now)
 end
 
 --------------------------------------------------------------------------------
@@ -242,6 +269,7 @@ type WalkState = {
 	session: Session,
 	now: number,
 	nodes: number,
+	sourceCount: number,
 	codeScope: boolean,
 	sources: { [string]: { bytes: number, sha256: string } },
 }
@@ -256,12 +284,14 @@ local function buildPod(instance: Instance, state: WalkState, forcedRefHex: stri
 		return nil
 	end
 
-	if forcedRefHex == nil and state.session.isExcluded(instance) then
-		-- `AvoidSync` / `--!ignoresync` (SyncScope): the instance and its
-		-- subtree stay in Studio — nothing of it is pulled, so nothing of it
-		-- lands on disk and none of its bytes count against the transfer
-		-- bounds
-		return nil
+	local inspectedSource: string? = nil
+	if forcedRefHex == nil then
+		-- The marker check and the manifest must describe the same text.
+		local excluded, source = state.session.isExcluded(instance)
+		if excluded then
+			return nil
+		end
+		inspectedSource = source
 	end
 
 	state.nodes += 1
@@ -296,8 +326,9 @@ local function buildPod(instance: Instance, state: WalkState, forcedRefHex: stri
 	end
 
 	if isScript then
-		local entry = captureSource(instance, refHex, state.now)
+		local entry = captureSource(instance, refHex, state.now, inspectedSource)
 
+		state.sourceCount += 1
 		state.sources[refHex] = {
 			bytes = #entry.bytes,
 			sha256 = entry.sha256,
@@ -357,7 +388,9 @@ function Bulk.ops.read_subtree(args: Args, _ctx)
 		session = activeSession,
 		now = now,
 		nodes = 0,
-		codeScope = SyncScope.isCode(),
+		sourceCount = 0,
+		-- Rojo scope pulls what its files can carry, like code scope
+		codeScope = SyncScope.isCode() or SyncScope.isRojo(),
 		sources = {},
 	}
 
@@ -383,11 +416,7 @@ function Bulk.ops.read_subtree(args: Args, _ctx)
 
 	-- Omitted when the subtree holds no scripts: an empty Luau map would
 	-- JSON-encode as an array
-	local sourceCount = 0
-
-	for _ in state.sources do
-		sourceCount += 1
-	end
+	local sourceCount = state.sourceCount
 
 	if sourceCount > 0 then
 		pod.sources = state.sources
@@ -395,46 +424,17 @@ function Bulk.ops.read_subtree(args: Args, _ctx)
 
 	Log.trace(`read_subtree: {state.nodes} nodes, {sourceCount} script sources`)
 
-	return { snapshot = pod }
+	return { snapshot = pod, sourceReadBatch = 1 }
 end
 
---- `source_read {ref, offset?, maxLen?}` → `{data, eof, totalBytes}`: one
---- bounded base64 part of the captured source bytes. Serves the capture made
---- by `read_subtree` (re-capturing only on cache miss); the part that serves
---- the final byte completes the transfer and drops the capture.
-function Bulk.ops.source_read(args: Args, _ctx)
-	local activeSession = requireSession()
-	local refHex, ref = validateRefArg(args.ref)
-
-	local offset = 0
-
-	if args.offset ~= nil then
-		if type(args.offset) ~= "number" or args.offset < 0 or args.offset % 1 ~= 0 then
-			error(Error.new(Error.INVALID_ARGUMENT, "offset must be a non-negative integer"), 0)
-		end
-
-		offset = args.offset
-	end
-
-	local maxLen = Bulk.LIMITS.sourceReadMaxLen
-
-	if args.maxLen ~= nil then
-		if
-			type(args.maxLen) ~= "number"
-			or args.maxLen < 1
-			or args.maxLen > Bulk.LIMITS.sourceReadMaxLen
-			or args.maxLen % 1 ~= 0
-		then
-			error(Error.new(Error.INVALID_ARGUMENT, `maxLen must be an integer of 1-{Bulk.LIMITS.sourceReadMaxLen}`), 0)
-		end
-
-		maxLen = args.maxLen
-	end
-
-	local now = os.clock()
-
-	sweepMinted(now)
-
+local function readPart(
+	activeSession: Session,
+	refHex: string,
+	ref: buffer,
+	offset: number,
+	maxLen: number,
+	now: number
+)
 	local cached = SourceCache.read(cache, refHex, offset, maxLen, now)
 
 	if cached == nil then
@@ -462,6 +462,100 @@ function Bulk.ops.source_read(args: Args, _ctx)
 		eof = part.eof,
 		totalBytes = part.totalBytes,
 	}
+end
+
+-- Multiple complete scripts can share one request. Check the entire envelope
+-- before consuming a capture, and bound both the work and the encoded reply.
+local function readBatch(activeSession: Session, entries: any, now: number)
+	local function invalid(message: string)
+		error(Error.new(Error.INVALID_ARGUMENT, message), 0)
+	end
+
+	if type(entries) ~= "table" or #entries < 1 or #entries > Bulk.LIMITS.sourceReadMaxParts then
+		invalid("entries must be an array of 1-64 parts")
+	end
+
+	local seen: { [string]: boolean } = {}
+	local requests = table.create(#entries)
+	local bytes = 0
+	local count = 0
+	for index, entry in entries do
+		if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #entries or type(entry) ~= "table" then
+			invalid("entries must be an array of parts")
+		end
+		local refHex, ref = validateRefArg(entry.ref)
+		local maxLen = entry.maxLen
+		if seen[refHex] or entry.offset ~= nil then
+			invalid("batched reads need distinct refs at the start of each script")
+		end
+		if type(maxLen) ~= "number" or maxLen % 1 ~= 0 or maxLen < 1 or maxLen > Bulk.LIMITS.sourceReadMaxLen then
+			invalid("each maxLen must be an integer of 1-65536")
+		end
+		bytes += maxLen
+		if bytes > Bulk.LIMITS.sourceReadBatchBytes then
+			invalid("requested data exceeds the source batch byte limit")
+		end
+		count += 1
+		seen[refHex] = true
+		requests[index] = { refHex = refHex, ref = ref, maxLen = maxLen }
+	end
+	if count ~= #entries then
+		invalid("entries must be a dense array")
+	end
+
+	local parts = table.create(count)
+	for index, request in ipairs(requests) do
+		local part = readPart(activeSession, request.refHex, request.ref, 0, request.maxLen, now)
+		parts[index] = {
+			ref = request.refHex,
+			data = part.data,
+			totalBytes = part.totalBytes,
+			eof = part.eof,
+		}
+	end
+	return { parts = parts }
+end
+
+--- A legacy offset-based part or an ordered group of complete small sources.
+function Bulk.ops.source_read(args: Args, _ctx)
+	local activeSession = requireSession()
+	local now = os.clock()
+	sweepMinted(now)
+
+	if args.entries ~= nil then
+		if args.ref ~= nil or args.offset ~= nil or args.maxLen ~= nil then
+			error(Error.new(Error.INVALID_ARGUMENT, "entries cannot be mixed with a single part"), 0)
+		end
+		return readBatch(activeSession, args.entries, now)
+	end
+
+	local refHex, ref = validateRefArg(args.ref)
+	local offset = 0
+
+	if args.offset ~= nil then
+		if type(args.offset) ~= "number" or args.offset < 0 or args.offset % 1 ~= 0 then
+			error(Error.new(Error.INVALID_ARGUMENT, "offset must be a non-negative integer"), 0)
+		end
+
+		offset = args.offset
+	end
+
+	local maxLen = Bulk.LIMITS.sourceReadMaxLen
+
+	if args.maxLen ~= nil then
+		if
+			type(args.maxLen) ~= "number"
+			or args.maxLen < 1
+			or args.maxLen > Bulk.LIMITS.sourceReadMaxLen
+			or args.maxLen % 1 ~= 0
+		then
+			error(Error.new(Error.INVALID_ARGUMENT, `maxLen must be an integer of 1-{Bulk.LIMITS.sourceReadMaxLen}`), 0)
+		end
+
+		maxLen = args.maxLen
+	end
+
+	return readPart(activeSession, refHex, ref, offset, maxLen, now)
 end
 
 return Bulk

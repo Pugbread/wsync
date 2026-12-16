@@ -756,46 +756,102 @@ fn input_screens_the_action_array_before_the_network() {
 	assert!(cli_stderr(&output).contains("--timeout"));
 }
 
+// ---------------------------------------------------------------------------
+// Capture files — read off disk from the directory every Studio shares
+// ---------------------------------------------------------------------------
+
+/// The writer pid the CLI attributes the fake plugin's files to. The fake
+/// plugin's socket lives in this test process, so tracing the plugin
+/// connection back to its owner lands here, where in real use it finds Studio
+fn our_pid() -> u32 {
+	std::process::id()
+}
+
+/// A pid no process of this test owns, standing in for another project's
+/// Studio capturing at the same time
+fn foreign_pid() -> u32 {
+	if our_pid() == 4_242 {
+		4_243
+	} else {
+		4_242
+	}
+}
+
+/// The engine's name for a capture: `wob-<writer pid><6-digit sequence>`
+fn wob_name(pid: u32, sequence: u32) -> String {
+	format!("wob-{pid}{sequence:06}")
+}
+
+/// An RGBA PNG of noise, so it stays well above the collector's size floor
+/// and every seed's bytes are distinguishable
+fn noise_png(width: u32, height: u32, seed: u32) -> Vec<u8> {
+	let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+	let pixels: Vec<u8> = (0..width * height * 4)
+		.map(|_| {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+
+			(state >> 24) as u8
+		})
+		.collect();
+
+	let mut buf = Vec::new();
+	let mut encoder = png::Encoder::new(&mut buf, width, height);
+
+	encoder.set_color(png::ColorType::Rgba);
+	encoder.set_depth(png::BitDepth::Eight);
+
+	let mut writer = encoder.write_header().unwrap();
+
+	writer.write_image_data(&pixels).unwrap();
+	writer.finish().unwrap();
+
+	buf
+}
+
+/// Bytes that start like an MP4 (`ftyp` at offset 4), padded to `length`
+fn fake_mp4(length: usize, fill: u8) -> Vec<u8> {
+	let mut bytes = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2".to_vec();
+
+	bytes.resize(length, fill);
+
+	bytes
+}
+
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+	let reader = png::Decoder::new(bytes).read_info().expect("the PNG decodes");
+
+	(reader.info().width, reader.info().height)
+}
+
 #[test]
 fn playtest_capture_reads_the_engine_screenshot_file() {
 	// A running playtest can't read a screenshot back into pixels, so
 	// `playtest capture` triggers a CaptureScreenshot and reads the PNG the
 	// engine drops in Roblox's tmp-capture-storage. Here the fake plugin plays
-	// the engine: on `playtest_screenshot` it writes a wob-* PNG into the
-	// directory we point the CLI at with WSYNC_TMP_CAPTURE_DIR.
-	const WIDTH: u32 = 8;
-	const HEIGHT: u32 = 6;
-
-	let png_bytes = {
-		let mut buf = Vec::new();
-		let mut encoder = png::Encoder::new(&mut buf, WIDTH, HEIGHT);
-
-		encoder.set_color(png::ColorType::Rgba);
-		encoder.set_depth(png::BitDepth::Eight);
-
-		let mut writer = encoder.write_header().unwrap();
-
-		writer
-			.write_image_data(&vec![0x7fu8; (WIDTH * HEIGHT * 4) as usize])
-			.unwrap();
-		writer.finish().unwrap();
-
-		buf
-	};
+	// the engine: on `playtest_screenshot` it writes the frame into the
+	// directory we point the CLI at with WSYNC_TMP_CAPTURE_DIR — along with a
+	// clip this Studio is recording and, newest of all, another Studio's
+	// frame. Only this Studio's PNG may be taken.
+	let ours = noise_png(8, 6, 1);
+	let theirs = noise_png(3, 2, 2);
 
 	let wob = tempfile::tempdir().expect("temp wob dir");
 	let wob_path = wob.path().to_path_buf();
 
 	let daemon = start_daemon(None);
-	let plugin_png = png_bytes.clone();
 	let plugin_dir = wob_path.clone();
+	let (plugin_ours, plugin_theirs) = (ours.clone(), theirs.clone());
 	let journal = spawn_cli_plugin(
 		&daemon,
 		"playtest-screenshot",
 		Arc::new(move |op, _args| match op {
 			"playtest_screenshot" => {
 				// The engine's side effect: a fresh frame lands on disk
-				fs::write(plugin_dir.join("wob-1"), &plugin_png).unwrap();
+				fs::write(plugin_dir.join(wob_name(our_pid(), 1)), &plugin_ours).unwrap();
+				fs::write(plugin_dir.join(wob_name(our_pid(), 2)), fake_mp4(4096, 7)).unwrap();
+				fs::write(plugin_dir.join(wob_name(foreign_pid(), 3)), &plugin_theirs).unwrap();
 
 				CliAnswer::Value(json!({ "ok": true, "contentId": "rbxtemp://1" }))
 			}
@@ -837,25 +893,194 @@ fn playtest_capture_reads_the_engine_screenshot_file() {
 	assert!(ops.contains(&"playtest_screenshot".to_owned()), "ops: {ops:?}");
 	assert!(!ops.iter().any(|op| op == "capture_read" || op == "playtest_capture"));
 
-	// The output is the PNG the engine wrote, verified and copied out
+	// The output is this Studio's PNG, verified and copied out
 	let encoded = fs::read(&output_path).expect("the capture PNG exists");
-	let reader = png::Decoder::new(encoded.as_slice())
-		.read_info()
-		.expect("the written PNG decodes");
 
-	assert_eq!((reader.info().width, reader.info().height), (WIDTH, HEIGHT));
+	assert_eq!(encoded, ours, "the capture must be this Studio's frame");
+	assert_eq!(png_size(&encoded), (8, 6));
 
-	// The engine's temp file is removed once we've consumed it
+	// This Studio's temp file is removed once consumed; the other Studio's
+	// frame and this Studio's clip are left exactly where the engine put them
 	assert!(
-		!wob_path.join("wob-1").exists(),
+		!wob_path.join(wob_name(our_pid(), 1)).exists(),
 		"the wob temp file should be cleaned up after read"
 	);
+	assert_eq!(
+		fs::read(wob_path.join(wob_name(foreign_pid(), 3))).ok(),
+		Some(theirs),
+		"another Studio's frame must never be taken or deleted"
+	);
+	assert!(wob_path.join(wob_name(our_pid(), 2)).exists());
 
 	// A non-PlayClient context is refused before any network work
 	let output = sandbox.run(&["playtest", "capture", "--context", "server"]);
 
 	assert!(!output.status.success());
 	assert!(cli_stderr(&output).contains("PlayClient"));
+}
+
+#[test]
+fn playtest_clip_takes_this_studios_mp4_only() {
+	// The clip path keeps the largest file that appears while it records, so
+	// a bigger clip from another Studio, or a screenshot, used to win
+	let ours = fake_mp4(8 * 1024, 1);
+
+	let wob = tempfile::tempdir().expect("temp wob dir");
+	let wob_path = wob.path().to_path_buf();
+
+	let daemon = start_daemon(None);
+	let plugin_dir = wob_path.clone();
+	let plugin_ours = ours.clone();
+	let _journal = spawn_cli_plugin(
+		&daemon,
+		"playtest-video",
+		Arc::new(move |op, _args| match op {
+			"playtest_video" => {
+				fs::write(plugin_dir.join(wob_name(foreign_pid(), 1)), fake_mp4(64 * 1024, 2)).unwrap();
+				fs::write(plugin_dir.join(wob_name(our_pid(), 1)), &plugin_ours).unwrap();
+				fs::write(plugin_dir.join(wob_name(our_pid(), 2)), noise_png(64, 64, 3)).unwrap();
+
+				CliAnswer::Value(json!({ "ok": true, "result": "Success|Success" }))
+			}
+			_ => CliAnswer::Failure("UNKNOWN_OP", "the fake plugin does not implement this op"),
+		}),
+	);
+
+	let sandbox = CliSandbox::new();
+	let output_path = sandbox.work.path().join("clip.mp4");
+
+	let output = sandbox.run_with_envs(
+		&[
+			"playtest",
+			"clip",
+			"--context",
+			"client:1",
+			"--seconds",
+			"1",
+			"-o",
+			&output_path.to_string_lossy(),
+			"--project",
+			&daemon.root.to_string_lossy(),
+			"--port",
+			&daemon.port.to_string(),
+			"--raw",
+		],
+		&[("WSYNC_TMP_CAPTURE_DIR", wob_path.to_str().unwrap())],
+	);
+
+	assert!(output.status.success(), "playtest clip failed: {}", cli_stderr(&output));
+	assert_eq!(
+		fs::read(&output_path).ok(),
+		Some(ours),
+		"the clip must be this Studio's MP4, not the larger foreign one or a screenshot"
+	);
+}
+
+#[test]
+fn run_collects_only_this_studios_media_and_matches_each_record_by_type() {
+	// A playscript takes a screenshot and a clip while another project's
+	// Studio captures into the same directory. Its frames land first, so a
+	// first-come queue saved them under this run's names, and handed the
+	// clip record a PNG. Each record must get this Studio's file of its kind.
+	let our_png = noise_png(32, 32, 1);
+	let our_mp4 = fake_mp4(4096, 2);
+	let their_png = noise_png(40, 20, 3);
+	let their_mp4 = fake_mp4(4096, 4);
+
+	let wob = tempfile::tempdir().expect("temp wob dir");
+	let wob_path = wob.path().to_path_buf();
+
+	let daemon = start_daemon(None);
+	let polls = Mutex::new(0_usize);
+	let plugin_dir = wob_path.clone();
+	let files = [
+		(wob_name(foreign_pid(), 1), their_png.clone()),
+		(wob_name(foreign_pid(), 2), their_mp4.clone()),
+		(wob_name(our_pid(), 1), our_png.clone()),
+		(wob_name(our_pid(), 2), our_mp4.clone()),
+	];
+
+	let _journal = spawn_cli_plugin(
+		&daemon,
+		"run-media",
+		Arc::new(move |op, _args| match op {
+			"playtest_run_start" => CliAnswer::Value(json!({ "jobId": "job-1" })),
+			"playtest_run_poll" => {
+				let mut polls = polls.lock().unwrap();
+
+				*polls += 1;
+
+				if *polls == 1 {
+					// The engine's side effect of both Studios' captures
+					for (name, bytes) in &files {
+						fs::write(plugin_dir.join(name), bytes).unwrap();
+					}
+
+					return CliAnswer::Value(json!({
+						"records": [{ "type": "started", "jobId": "job-1", "mode": "play", "seq": 1 }],
+						"nextSeq": 1,
+						"done": false,
+					}));
+				}
+
+				// The clip is announced first, though this Studio's
+				// screenshot is not behind it in the directory
+				CliAnswer::Value(json!({
+					"records": [
+						{ "type": "capture", "context": "client:1", "name": "clip", "media": "mp4", "seconds": 1, "seq": 2 },
+						{ "type": "capture", "context": "client:1", "name": "shot", "media": "png", "seq": 3 },
+						{ "type": "result", "ok": true, "kind": "success", "exitCode": 0, "jobStatus": "completed", "seq": 4 },
+					],
+					"nextSeq": 4,
+					"done": true,
+					"exit": 0,
+				}))
+			}
+			"playtest_run_cancel" | "playtest_stop" | "playtest_status" => CliAnswer::Value(json!({})),
+			_ => CliAnswer::Failure("UNKNOWN_OP", "the fake plugin does not implement this op"),
+		}),
+	);
+
+	let sandbox = CliSandbox::new();
+	let script = script_file(&sandbox, "media.client.luau", "playtest.capture('shot')");
+	let captures = sandbox.work.path().join("captures");
+	let captures_flag = captures.to_string_lossy().into_owned();
+	let args = run_args(
+		&daemon,
+		&script.to_string_lossy(),
+		&["--capture-dir", &captures_flag, "--raw"],
+	);
+	let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+	let output = sandbox.run_with_envs(&arg_refs, &[("WSYNC_TMP_CAPTURE_DIR", wob_path.to_str().unwrap())]);
+
+	assert!(output.status.success(), "playtest run failed: {}", cli_stderr(&output));
+	assert!(
+		!cli_stderr(&output).contains("Failed to save"),
+		"every capture must be saved: {}",
+		cli_stderr(&output)
+	);
+
+	assert_eq!(fs::read(captures.join("clip.mp4")).ok(), Some(our_mp4));
+	assert_eq!(fs::read(captures.join("shot.png")).ok(), Some(our_png));
+
+	let mut saved: Vec<String> = fs::read_dir(&captures)
+		.unwrap()
+		.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+		.collect();
+
+	saved.sort();
+	assert_eq!(saved, ["clip.mp4", "shot.png"], "nothing else is collected");
+
+	// The other Studio's files are never touched
+	assert_eq!(
+		fs::read(wob_path.join(wob_name(foreign_pid(), 1))).ok(),
+		Some(their_png)
+	);
+	assert_eq!(
+		fs::read(wob_path.join(wob_name(foreign_pid(), 2))).ok(),
+		Some(their_mp4)
+	);
 }
 
 /// The workflow `playtest` step shares the poll loop: when its own deadline
@@ -927,4 +1152,49 @@ fn workflow_playtest_timeout_carries_client_failures() {
 		text.contains("\"clientFailures\"") && text.contains("Runner:3 function __wsync_run"),
 		"the step's error response must carry the client failure and its traceback: {outcome}"
 	);
+}
+
+/// The PlayClient runtime answers `playtest ui` with `items` (and `count`);
+/// the CLI printed `elements`, so every listing read "0 element(s)"
+#[test]
+fn ui_lists_the_records_the_runtime_answers_with() {
+	let daemon = start_daemon(None);
+
+	let _journal = spawn_cli_plugin(
+		&daemon,
+		"ui-items",
+		Arc::new(|op, _args| match op {
+			"playtest_ui" => CliAnswer::Value(json!({
+				"items": [
+					{ "class": "ScreenGui", "path": "Players/p/PlayerGui/Menu", "visible": true },
+					{ "class": "TextButton", "path": "Players/p/PlayerGui/Menu/Play", "text": "Play", "visible": true },
+				],
+				"count": 2,
+				"truncated": false,
+			})),
+			_ => CliAnswer::Failure("UNKNOWN_OP", "the fake plugin does not implement this op"),
+		}),
+	);
+
+	let sandbox = CliSandbox::new();
+	let project = daemon.root.to_string_lossy().into_owned();
+	let port = daemon.port.to_string();
+
+	let output = sandbox.run(&[
+		"playtest",
+		"ui",
+		"--context",
+		"client:1",
+		"--project",
+		&project,
+		"--port",
+		&port,
+	]);
+
+	assert!(output.status.success(), "{}", cli_stderr(&output));
+
+	let stdout = cli_stdout(&output);
+
+	assert!(stdout.contains("2 element(s)"), "{stdout}");
+	assert!(stdout.contains("Players/p/PlayerGui/Menu/Play"), "{stdout}");
 }

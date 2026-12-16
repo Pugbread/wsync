@@ -228,6 +228,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # WSync builds its own plugin. Compile the engine without the optional
+      # embedded plugin so a clean runner can bootstrap the first artifact.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the WSync plugin builder
+        run: cargo build --locked --bin wsync
+
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -244,22 +253,17 @@ jobs:
           unzip -o -j "$archive" aftman -d "${RUNNER_TEMP}/aftman"
           chmod +x "${RUNNER_TEMP}/aftman/aftman"
 
-      # `aftman install` installs every tool the nearest manifest lists, and
-      # plugin/aftman.toml lists six: argon, selene, stylua and
-      # wally-package-types are for *editing* the plugin, not for packaging it.
-      # Extracting the two lines the build needs keeps this to two downloads
-      # while the versions still come from plugin/aftman.toml — CI cannot drift
-      # from a contributor's machine without that file changing.
-      - name: Install rojo and wally at plugin/aftman.toml's pins
+      # Only Wally is needed from the plugin's pinned editing tools.
+      - name: Install the pinned version of Wally
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          pins=$(grep -E '^(rojo|wally)[[:space:]]*=' plugin/aftman.toml || true)
+          pins=$(grep -E '^wally[[:space:]]*=' plugin/aftman.toml || true)
           count=$(printf '%s' "$pins" | grep -c '=' || true)
-          if [ "$count" -ne 2 ]; then
-            echo "::error file=plugin/aftman.toml::expected a rojo pin and a wally pin, found $count"
+          if [ "$count" -ne 1 ]; then
+            echo "::error file=plugin/aftman.toml::expected a wally pin, found $count"
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}/toolchain"
@@ -276,28 +280,21 @@ jobs:
           "${RUNNER_TEMP}/aftman/aftman" install --no-trust-check
           echo "${HOME}/.aftman/bin" >> "$GITHUB_PATH"
 
-      # The installed binaries are aftman trampolines: they resolve a version
-      # from the nearest manifest at the moment they run, so "installed" and
-      # "runnable from plugin/" are different claims and only the second one
-      # builds anything.
-      - name: Toolchain resolves inside the plugin project
+      - name: Verify Wally resolves inside the plugin project
         working-directory: plugin
-        run: |
-          rojo --version
-          wally --version
+        run: wally --version
 
-      # --check runs *before* the build, against the manifest exactly as
-      # committed — run afterwards it would only compare the build to itself.
-      # If this fails: `node plugin/scripts/build.mjs` and commit the manifest.
-      # A failure right after a wally dependency published a new patch release
-      # is the same story with a different cause (plugin/wally.lock is
-      # git-ignored, so CI re-resolves the ranges); the resolved versions are
-      # printed above the diff.
+      # Check the committed manifest before the build replaces it. Reuse
+      # the resolved packages in the second build to keep the inputs identical.
       - name: Committed manifest matches a fresh build
+        env:
+          WSYNC_BUILD_BIN: ${{ github.workspace }}/target/debug/wsync
         run: node plugin/scripts/build.mjs --check
 
       - name: Build the plugin
-        run: node plugin/scripts/build.mjs
+        env:
+          WSYNC_BUILD_BIN: ${{ github.workspace }}/target/debug/wsync
+        run: node plugin/scripts/build.mjs --skip-wally
 
       - uses: actions/upload-artifact@v4
         with:

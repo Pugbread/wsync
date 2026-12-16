@@ -2085,11 +2085,19 @@ local function handleRequest(
 	local handler = handlers[op]
 
 	if handler == nil then
+		local known = {}
+
+		for name in handlers do
+			table.insert(known, name)
+		end
+
+		table.sort(known)
+
 		send(agent, {
 			type = "response",
 			requestId = requestId,
 			ok = false,
-			error = `unknown runtime op: {op}`,
+			error = `unknown runtime op: {op} (valid ops: {table.concat(known, ", ")})`,
 		})
 
 		return

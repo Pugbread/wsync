@@ -38,7 +38,7 @@ use crate::{
 	constants::BLACKLISTED_PATHS,
 	core::meta::{Context, ResolvedSyncRule},
 	ext::PathExt,
-	vfs::Vfs,
+	vfs::{disk_entries, ListedEntry, Vfs},
 	wsync_warn,
 };
 
@@ -51,11 +51,18 @@ pub const RESHAPE_SUFFIX: &str = ".wsync-reshape";
 /// over the daemon's `Vfs` and over the plain filesystem
 pub trait LayoutFs {
 	fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>>;
+	fn list_entries(&self, dir: &Path) -> io::Result<Vec<ListedEntry>> {
+		Ok(self.list(dir)?.into_iter().map(|path| (path, None)).collect())
+	}
 	fn is_dir(&self, path: &Path) -> bool;
 	fn is_file(&self, path: &Path) -> bool;
 }
 
 impl LayoutFs for Vfs {
+	fn list_entries(&self, dir: &Path) -> io::Result<Vec<ListedEntry>> {
+		Vfs::list_entries(self, dir)
+	}
+
 	fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
 		self.read_dir(dir)
 	}
@@ -73,6 +80,10 @@ impl LayoutFs for Vfs {
 pub struct DiskFs;
 
 impl LayoutFs for DiskFs {
+	fn list_entries(&self, dir: &Path) -> io::Result<Vec<ListedEntry>> {
+		disk_entries(dir)
+	}
+
 	fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
 		fs::read_dir(dir)?
 			.map(|entry| entry.map(|entry| entry.path()))
@@ -118,6 +129,15 @@ pub struct Shadowed {
 	pub reason: ShadowReason,
 }
 
+/// Information derived while resolving siblings. Retained only for the
+/// duration of this walk so later events re-evaluate the file type and rule.
+#[derive(Debug, Clone)]
+pub enum ChildKind {
+	File(Option<ResolvedSyncRule>),
+	Directory,
+	Unknown,
+}
+
 /// How one directory projects
 #[derive(Debug, Clone, Default)]
 pub struct DirLayout {
@@ -126,6 +146,10 @@ pub struct DirLayout {
 	pub inits: Vec<InitCandidate>,
 	/// Entries that project as children, sorted
 	pub children: Vec<PathBuf>,
+	/// One hint per child, in the same order as the public path list.
+	pub child_kinds: Vec<ChildKind>,
+	/// True only for a complete listing and built-in sidecar templates.
+	pub no_sidecars: bool,
 	/// Entries hidden by a same-named sibling form
 	pub shadowed: Vec<Shadowed>,
 	/// Reshape transaction leftovers (never projected)
@@ -164,8 +188,9 @@ pub fn is_excluded(path: &Path, context: &Context) -> bool {
 /// The init-file reading of a file, if its name matches a child pattern
 /// (first matching rule wins, exactly as for a lone init file)
 pub fn init_candidate(path: &Path, context: &Context) -> Option<InitCandidate> {
+	let file_name = Path::new(path.file_name()?);
 	context.sync_rules().iter().enumerate().find_map(|(index, rule)| {
-		rule.resolve_child(path)
+		rule.resolve_child_named(path, file_name)
 			.filter(|resolved| scope_allows_rule(context, &resolved.middleware, path))
 			.map(|resolved| InitCandidate {
 				path: path.to_owned(),
@@ -179,8 +204,12 @@ pub fn init_candidate(path: &Path, context: &Context) -> Option<InitCandidate> {
 /// The regular (non-init) reading of a file: the first sync rule whose
 /// pattern matches, with its index
 pub fn file_rule(path: &Path, context: &Context) -> Option<(usize, ResolvedSyncRule)> {
+	resolve_file(path, context, false)
+}
+
+fn resolve_file(path: &Path, context: &Context, known_file: bool) -> Option<(usize, ResolvedSyncRule)> {
 	context.sync_rules().iter().enumerate().find_map(|(index, rule)| {
-		rule.resolve(path)
+		rule.resolve_path(path, known_file)
 			.filter(|resolved| scope_allows_rule(context, &resolved.middleware, path))
 			.map(|resolved| (index, resolved))
 	})
@@ -224,21 +253,27 @@ pub fn folder_shape(dir: &Path, context: &Context, fs: &impl LayoutFs) -> io::Re
 /// Resolves how `dir` projects: its init files (winner first), its
 /// children, and the entries a same-named sibling form hides
 pub fn read_layout(dir: &Path, context: &Context, fs: &impl LayoutFs) -> io::Result<DirLayout> {
-	let mut entries = fs.list(dir)?;
+	let mut entries = fs.list_entries(dir)?;
 
-	// Directory order is filesystem-defined; sorting makes every decision
-	// below (and the children's order) reproducible
-	entries.sort();
+	// Sort once before filtering. This also makes the shadowing decisions
+	// and paths of staged leftovers deterministic.
+	entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
 	let mut layout = DirLayout {
 		dir: dir.to_owned(),
+		no_sidecars: context.uses_builtin_rules() && !entries.is_empty(),
 		..DirLayout::default()
 	};
 
-	let mut files = Vec::new();
+	let mut children = Vec::with_capacity(entries.len());
 	let mut dirs = Vec::new();
 
-	for entry in entries {
+	for (entry, kind) in entries {
+		// Check unfiltered entries. An ignored .meta.json can still supply
+		// data for a projected script. Unknown kinds include symlinks.
+		if kind.is_none() || entry.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+			layout.no_sidecars = false;
+		}
 		if is_staging(&entry) {
 			layout.staging.push(entry);
 			continue;
@@ -248,14 +283,22 @@ pub fn read_layout(dir: &Path, context: &Context, fs: &impl LayoutFs) -> io::Res
 			continue;
 		}
 
-		if fs.is_file(&entry) {
+		if kind.map_or_else(|| fs.is_file(&entry), |kind| kind.is_file()) {
 			if let Some(candidate) = init_candidate(&entry, context) {
 				layout.inits.push(candidate);
-			} else {
-				files.push(entry);
+				continue;
 			}
+			let resolved = resolve_file(&entry, context, kind.is_some());
+			let index = resolved.as_ref().map_or(0, |(index, _)| *index);
+			children.push((entry, ChildKind::File(resolved.map(|(_, rule)| rule)), index));
 		} else {
-			dirs.push(entry);
+			let entry_kind = if kind.is_some_and(|kind| kind.is_dir()) {
+				ChildKind::Directory
+			} else {
+				ChildKind::Unknown
+			};
+			dirs.push(children.len());
+			children.push((entry, entry_kind, 0));
 		}
 	}
 
@@ -265,29 +308,20 @@ pub fn read_layout(dir: &Path, context: &Context, fs: &impl LayoutFs) -> io::Res
 
 	let mut hidden: HashSet<PathBuf> = HashSet::new();
 
-	if !dirs.is_empty() && !files.is_empty() {
-		// Only a file named after a sibling folder can pair with it; the
-		// prefix test keeps the rule resolution off every other file
-		let dir_names: HashSet<&str> = dirs.iter().map(|dir| dir.get_name()).collect();
-		let mut flats: BTreeMap<String, Vec<(usize, &PathBuf)>> = BTreeMap::new();
+	if !dirs.is_empty() && children.len() != dirs.len() {
+		let dir_names: HashSet<&str> = dirs.iter().map(|&index| children[index].0.get_name()).collect();
+		let mut flats: BTreeMap<&str, Vec<(usize, &PathBuf)>> = BTreeMap::new();
 
-		for file in &files {
-			let name = file.get_name();
-
-			// An instance name is always a prefix of its file name (the
-			// suffix or extension stripped)
-			if !dir_names.iter().any(|dir| name.starts_with(dir)) {
-				continue;
-			}
-
-			if let Some((rule, instance)) = flat_name(file, context) {
-				if dir_names.contains(instance.as_str()) {
-					flats.entry(instance).or_default().push((rule, file));
+		for (file, kind, rule) in &children {
+			if let ChildKind::File(Some(resolved)) = kind {
+				if resolved.middleware != Middleware::Project && dir_names.contains(resolved.name.as_str()) {
+					flats.entry(&resolved.name).or_default().push((*rule, file));
 				}
 			}
 		}
 
-		for folder in &dirs {
+		for index in dirs {
+			let folder = &children[index].0;
 			let Some(pairs) = flats.get_mut(folder.get_name()) else {
 				continue;
 			};
@@ -320,14 +354,11 @@ pub fn read_layout(dir: &Path, context: &Context, fs: &impl LayoutFs) -> io::Res
 		}
 	}
 
-	let mut children: Vec<PathBuf> = files
+	(layout.children, layout.child_kinds) = children
 		.into_iter()
-		.chain(dirs)
-		.filter(|entry| !hidden.contains(entry))
-		.collect();
-	children.sort();
-
-	layout.children = children;
+		.filter(|(path, _, _)| !hidden.contains(path))
+		.map(|(path, kind, _)| (path, kind))
+		.unzip();
 
 	Ok(layout)
 }

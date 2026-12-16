@@ -158,8 +158,8 @@ pub const WAIT_SYNCED_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const WAIT_SYNCED_MAX_TIMEOUT_MS: u64 = 600_000;
 
 /// `wait-synced`: grace for the OS to deliver a finished write to the file
-/// watcher. The debouncer stage waits for a flush pass that started at least
-/// this long plus the debounce window after the barrier began. The OS queue
+/// watcher. At that cutoff the debouncer must prove delivery either by
+/// being fully idle or by finishing a pass covering the cutoff. The OS queue
 /// is the one leg nothing can observe, so this is the barrier's only
 /// time-based assumption; FSEvents/inotify normally deliver within a few ms
 pub const WATCHER_DELIVERY_SLACK: Duration = Duration::from_millis(150);
@@ -307,4 +307,93 @@ pub fn default_sync_rules() -> &'static Vec<SyncRule> {
 				.with_child_pattern("init.rbxmx"),
 		]
 	})
+}
+
+/// Rojo 7's own file conventions (`snapshot_middleware::default_sync_rules`
+/// and the directory init order in Rojo's `get_dir_middleware`), used by Rojo
+/// scope so a team's Rojo repository projects exactly as Rojo builds it.
+///
+/// Init files come first, as child-only rules in Rojo's init priority (a
+/// module `init.luau` outranks `init.server.luau`, the reverse of WSync's
+/// order); file rules follow as pattern-only rules, with `.luau` ahead of
+/// `.lua` so a script created in Studio is written as `.luau`, as Rojo's
+/// syncback does. Rojo knows no `.data.json`, `.md`, `.msgpack`, `.local`,
+/// `.runserver` or `.src` forms, and only scripts and `init.csv` define a
+/// folder — anything else Rojo ignores is ignored here too.
+///
+/// `emitLegacyScripts` (default true) decides what `.server`/`.client` mean:
+/// the classic `Script` (RunContext Legacy) and `LocalScript`, or `Script`s
+/// with RunContext Server and Client.
+pub fn rojo_sync_rules(emit_legacy_scripts: bool) -> &'static Vec<SyncRule> {
+	static LEGACY: OnceLock<Vec<SyncRule>> = OnceLock::new();
+	static RUN_CONTEXT: OnceLock<Vec<SyncRule>> = OnceLock::new();
+
+	fn build(emit_legacy_scripts: bool) -> Vec<SyncRule> {
+		let (server, client) = if emit_legacy_scripts {
+			(Middleware::ServerScript, Middleware::LocalScript)
+		} else {
+			(Middleware::RunServerScript, Middleware::ClientScript)
+		};
+
+		vec![
+			// Directory init files, in Rojo's priority
+			SyncRule::new(Middleware::Project).with_child_pattern("default.project.json"),
+			SyncRule::new(Middleware::ModuleScript).with_child_pattern("init.luau"),
+			SyncRule::new(Middleware::ModuleScript).with_child_pattern("init.lua"),
+			SyncRule::new(server.clone()).with_child_pattern("init.server.luau"),
+			SyncRule::new(server.clone()).with_child_pattern("init.server.lua"),
+			SyncRule::new(client.clone()).with_child_pattern("init.client.luau"),
+			SyncRule::new(client.clone()).with_child_pattern("init.client.lua"),
+			SyncRule::new(Middleware::PluginScript).with_child_pattern("init.plugin.lua"),
+			SyncRule::new(Middleware::PluginScript).with_child_pattern("init.plugin.luau"),
+			SyncRule::new(Middleware::LocalizationTable).with_child_pattern("init.csv"),
+			// Instance metadata
+			SyncRule::new(Middleware::InstanceData)
+				.with_pattern("*.meta.json")
+				.with_child_pattern("init.meta.json"),
+			// Files, in Rojo's order
+			SyncRule::new(server.clone())
+				.with_pattern("*.server.luau")
+				.with_suffix(".server.luau"),
+			SyncRule::new(server)
+				.with_pattern("*.server.lua")
+				.with_suffix(".server.lua"),
+			SyncRule::new(client.clone())
+				.with_pattern("*.client.luau")
+				.with_suffix(".client.luau"),
+			SyncRule::new(client)
+				.with_pattern("*.client.lua")
+				.with_suffix(".client.lua"),
+			SyncRule::new(Middleware::PluginScript)
+				.with_pattern("*.plugin.luau")
+				.with_suffix(".plugin.luau"),
+			SyncRule::new(Middleware::PluginScript)
+				.with_pattern("*.plugin.lua")
+				.with_suffix(".plugin.lua"),
+			SyncRule::new(Middleware::ModuleScript).with_pattern("*.luau"),
+			SyncRule::new(Middleware::ModuleScript).with_pattern("*.lua"),
+			SyncRule::new(Middleware::Project)
+				.with_pattern("*.project.json")
+				.with_suffix(".project.json"),
+			SyncRule::new(Middleware::JsonModel)
+				.with_pattern("*.model.json")
+				.with_suffix(".model.json"),
+			SyncRule::new(Middleware::JsonModule)
+				.with_pattern("*.json")
+				.with_excludes(&["*.meta.json"]),
+			SyncRule::new(Middleware::TomlModule).with_pattern("*.toml"),
+			SyncRule::new(Middleware::LocalizationTable).with_pattern("*.csv"),
+			SyncRule::new(Middleware::StringValue).with_pattern("*.txt"),
+			SyncRule::new(Middleware::RbxmxModel).with_pattern("*.rbxmx"),
+			SyncRule::new(Middleware::RbxmModel).with_pattern("*.rbxm"),
+			SyncRule::new(Middleware::YamlModule).with_pattern("*.yml"),
+			SyncRule::new(Middleware::YamlModule).with_pattern("*.yaml"),
+		]
+	}
+
+	if emit_legacy_scripts {
+		LEGACY.get_or_init(|| build(true))
+	} else {
+		RUN_CONTEXT.get_or_init(|| build(false))
+	}
 }

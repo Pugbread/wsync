@@ -41,6 +41,7 @@
   ],
   "notes": [
     "Does not mutate disk or Studio.",
+    "Accepts `--project <path>` like every live command; the plan reads nothing from it and carries it into `executeCommand`.",
     "Returns `mutates`, `requires`, `risks`, and an `executeCommand` string.",
     "Available as a dry-run explanation before a risky write; it is not a mandatory ritual before every mutation.",
     "`plan set`, `plan new` and `plan rm` take the Studio path positionally or as `--path`, exactly like the commands they explain."

@@ -24,7 +24,7 @@
 --   fetchDetails(): Promise<Types.Project>
 --   subscribe(): Promise
 --   unsubscribe(): Promise
---   getSnapshot(ref?): Promise<Types.AddedSnapshot>
+--   getSnapshot(ref?, pairingOnly?): Promise<Types.AddedSnapshot>
 --   read(): Promise<Types.Message?>          -- next server message (nil = destroyed)
 --   write(changes): Promise                  -- Studio -> server syncback batch
 --   open(ref, line): Promise                 -- open-in-editor
@@ -56,7 +56,7 @@ export type Transport = {
 	fetchDetails: (self: Transport) -> any,
 	subscribe: (self: Transport) -> any,
 	unsubscribe: (self: Transport) -> any,
-	getSnapshot: (self: Transport, instance: Types.Ref?) -> any,
+	getSnapshot: (self: Transport, instance: Types.Ref?, pairingOnly: boolean?) -> any,
 	read: (self: Transport) -> any,
 	write: (self: Transport, changes: Types.Changes) -> any,
 	open: (self: Transport, instance: Types.Ref, line: number) -> any,

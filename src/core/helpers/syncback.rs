@@ -168,15 +168,13 @@ pub fn verify_path(path: &mut PathBuf, name: &mut String, meta: &mut Meta, vfs: 
 	}
 }
 
-pub fn validate_properties(properties: Properties, filter: &SyncbackFilter) -> Properties {
+pub fn validate_properties(mut properties: Properties, filter: &SyncbackFilter) -> Properties {
 	// Temporary solution for empty Luau maps being serialized as arrays
 	if properties.contains_key(&ustr("ArgonEmpty")) {
 		UstrMap::new()
 	} else {
+		properties.retain(|property, _| !filter.matches_property(property));
 		properties
-			.into_iter()
-			.filter(|(property, _)| !filter.matches_property(property))
-			.collect()
 	}
 }
 

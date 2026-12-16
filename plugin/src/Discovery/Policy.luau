@@ -12,13 +12,19 @@
 --                           the whole list (pure manual mode)
 --   * matching            — strict-GameId ranking of `/hello` responses
 --                           against the open place
---   * the state machine   — idle → scanning → found/create-ready/no-broker,
+--   * the state machine   — idle → scanning → found/rojo-ready/create-ready/no-broker,
 --                           the two-step Create Project confirm (Confirm is
 --                           the only transition that emits a create request),
 --                           bounded daemon wait, retry/cancel with a
 --                           generation counter that aborts stale async work
 --   * presentation        — the status line, dot color and action button for
 --                           every state (Design §9.2 vocabulary)
+--
+-- A daemon serving a team's Rojo repository (hello `scope: "rojo"`) is never
+-- connected on its own: a scan the plugin started by itself (AutoConnect on
+-- place open, AutoReconnect) stops at `rojo-ready` — "[ROJO IDENTIFIED]" and a
+-- Connect button — and only a click connects. A scan the user started by
+-- clicking Connect connects straight away; that click was the decision.
 --
 -- Discovery orchestrates the HTTP side; App executes the effects this
 -- machine returns. No requires, no Roblox APIs — loadable under a standalone
@@ -137,6 +143,7 @@ export type StateName =
 	"idle"
 	| "scanning"
 	| "found"
+	| "rojo-ready"
 	| "create-ready"
 	| "create-confirm"
 	| "creating"
@@ -149,10 +156,15 @@ export type State = {
 	--- Bumped by every user-initiated transition; async completions carry the
 	--- generation they started under and are ignored when it went stale
 	generation: number,
-	-- found: the daemon to connect to
+	-- scanning: the user clicked Connect (a Rojo daemon found by this scan
+	-- connects); false for AutoConnect/AutoReconnect scans
+	manual: boolean?,
+	-- found / rojo-ready: the daemon to connect to
 	host: string?,
 	port: number?,
 	project: string?,
+	-- found / rojo-ready: the daemon serves a team's Rojo repository
+	rojo: boolean?,
 	-- create flow: the broker match the request goes to (opaque to the machine)
 	broker: any?,
 	-- create flow: the broker already has a project for this game (its hello
@@ -168,7 +180,8 @@ export type State = {
 
 export type EventKind =
 	-- User intents
-	"start" -- idle: the action button or AutoConnect
+	"start" -- idle: the action button (`auto` unset) or AutoConnect/AutoReconnect (`auto = true`)
+	| "connect" -- rojo-ready: the user's click that connects to the identified Rojo daemon
 	| "cancel" -- scanning/found → idle; waiting-daemon → create-ready
 	| "retry" -- no-broker/error: back to a fresh scan
 	| "create" -- create-ready: confirm step for a new project; straight to the POST for a known one
@@ -188,6 +201,8 @@ export type EventKind =
 export type Event = {
 	kind: EventKind,
 	generation: number?,
+	auto: boolean?,
+	rojo: boolean?,
 	host: string?,
 	port: number?,
 	project: string?,
@@ -242,17 +257,27 @@ function Policy.step(state: State, event: Event): (State, Effect?)
 
 	if kind == "start" then
 		if state.name == "idle" then
-			return make("scanning", state.generation + 1), "scan"
+			return make("scanning", state.generation + 1, { manual = event.auto ~= true }), "scan"
+		end
+	elseif kind == "connect" then
+		if state.name == "rojo-ready" then
+			return make("found", state.generation + 1, {
+				host = state.host,
+				port = state.port,
+				project = state.project,
+				rojo = true,
+			}),
+				"connect"
 		end
 	elseif kind == "cancel" then
-		if state.name == "scanning" or state.name == "found" then
+		if state.name == "scanning" or state.name == "found" or state.name == "rojo-ready" then
 			return make("idle", state.generation + 1), nil
 		elseif state.name == "waiting-daemon" then
 			return make("create-ready", state.generation + 1, { broker = state.broker, known = state.known }), nil
 		end
 	elseif kind == "retry" then
 		if state.name == "no-broker" or state.name == "error" then
-			return make("scanning", state.generation + 1), "scan"
+			return make("scanning", state.generation + 1, { manual = true }), "scan"
 		end
 	elseif kind == "create" then
 		if state.name == "create-ready" then
@@ -285,10 +310,22 @@ function Policy.step(state: State, event: Event): (State, Effect?)
 
 		if kind == "scan-found" then
 			if state.name == "scanning" then
+				-- A Rojo daemon the plugin found by itself waits for a click
+				if event.rojo and not state.manual then
+					return make("rojo-ready", state.generation, {
+						host = event.host,
+						port = event.port,
+						project = event.project,
+						rojo = true,
+					}),
+						nil
+				end
+
 				return make("found", state.generation, {
 					host = event.host,
 					port = event.port,
 					project = event.project,
+					rojo = event.rojo == true,
 				}),
 					"connect"
 			end
@@ -372,7 +409,12 @@ export type Descriptor = {
 	action: string?,
 	--- Whether the confirm step's secondary Back button is shown
 	back: boolean,
+	--- A highlighted tag above the status line ("[ROJO IDENTIFIED]")
+	tag: string?,
 }
+
+--- The tag every Rojo-daemon state carries
+Policy.ROJO_TAG = "[ROJO IDENTIFIED]"
 
 --- The status line, dot color and button label for a state (Design §9.2
 --- vocabulary). `env` carries the place name and the Settings values so the
@@ -409,6 +451,20 @@ function Policy.describe(state: State, env: Env): Descriptor
 			dot = "green" :: Dot,
 			action = "Cancel",
 			back = false,
+			tag = if state.rojo then Policy.ROJO_TAG else nil,
+		}
+	elseif name == "rojo-ready" then
+		local project = state.project or "project"
+		local where = if state.host == nil or Policy.isLoopback(state.host :: string)
+			then `port {state.port}`
+			else `{state.host}:{state.port}`
+
+		return {
+			status = `'{project}' on {where} · one-way, disk → Studio. Connecting replaces this place's scripts with the repository's, like a Rojo sync`,
+			dot = "amber" :: Dot,
+			action = "Connect",
+			back = false,
+			tag = Policy.ROJO_TAG,
 		}
 	elseif name == "create-ready" then
 		-- A known game is the app's own project with its daemon down: the

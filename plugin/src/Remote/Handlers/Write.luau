@@ -16,7 +16,11 @@
 --     only — a failure is a failed op, never a raw `.Source` fallback (§6.1);
 --   * every mutation tags its response meta with `mutation: true` plus a
 --     compact audit object for the daemon's writes.log
---     (ctx.audit -> WriteRules.shapeAudit).
+--     (ctx.audit -> WriteRules.shapeAudit);
+--   * every op is its own Studio undo: `beginChange` right before the first
+--     mutation opens the op's change-history recording (Remote.dispatch),
+--     and removals set `Parent = nil` instead of calling `Destroy()`, so an
+--     undo can bring the instance back.
 --
 -- `attr_ls` and `tag_ls` are read-only conveniences colocated with their
 -- families; `open_in_editor` changes Studio UI state only (the select_set
@@ -173,6 +177,16 @@ end
 -- set / set_batch
 --------------------------------------------------------------------------------
 
+--- Called right before an op's first mutation: opens the op's own
+--- change-history recording (Remote.dispatch commits it), so the write is
+--- exactly one Studio undo. A dispatch context without the hook (a direct
+--- handler call) simply records nothing.
+local function beginChange(ctx: any)
+	if type(ctx) == "table" and type(ctx.change) == "function" then
+		ctx.change()
+	end
+end
+
 Write.ops = {} :: { [string]: (args: Args, ctx: any) -> any }
 
 --- `set {path, prop, value, forceParent?}` — one guarded property write.
@@ -188,6 +202,7 @@ function Write.ops.set(args: Args, ctx)
 		invalid("Parent must be an InstancePath tag or null")
 	end
 
+	beginChange(ctx)
 	applyProperty(instance, prop, decoded)
 
 	local path = (Paths.pathOf(instance))
@@ -234,6 +249,7 @@ function Write.ops.set_batch(args: Args, ctx)
 			local instance = Paths.resolve(write.path)
 			local decoded = Codec.decode(write.value)
 
+			beginChange(ctx)
 			applyProperty(instance, write.prop, decoded)
 
 			if firstAppliedPath == nil then
@@ -292,10 +308,17 @@ function Write.ops.new(args: Args, ctx)
 
 	local instance = created :: Instance
 
-	-- Everything below must clean up the unparented instance on failure
+	-- Everything below must clean up the half-built instance on failure.
+	-- Once parented it is inside the op's recording, so it leaves by
+	-- `Parent = nil` (the recording then nets to nothing); an instance that
+	-- never entered the place is simply destroyed
 	local function rollback(caught: any): never
 		pcall(function()
-			instance:Destroy()
+			if instance.Parent ~= nil then
+				instance.Parent = nil
+			else
+				instance:Destroy()
+			end
 		end)
 
 		error(caught, 0)
@@ -362,6 +385,8 @@ function Write.ops.new(args: Args, ctx)
 		end
 	end
 
+	beginChange(ctx)
+
 	local okParent, caughtParent = pcall(function()
 		applyProperty(instance, "Parent", parent)
 	end)
@@ -391,21 +416,25 @@ function Write.ops.new(args: Args, ctx)
 	}
 end
 
---- `rm {path}` — destroy one instance.
+--- `rm {path}` — remove one instance from the place. It is unparented
+--- (`Parent = nil`), never `Destroy()`ed: a destroyed instance's Parent is
+--- locked, so `undo` could not bring it back.
 function Write.ops.rm(args: Args, ctx)
 	local instance = Paths.resolve(args.path)
 
 	if instance == game then
-		invalid("cannot destroy the DataModel")
+		invalid("cannot remove the DataModel")
 	end
 
-	-- Captured before Destroy: afterwards the instance is unrooted and its
+	-- Captured before removal: afterwards the instance is unrooted and its
 	-- path is gone.
 	local path = (Paths.pathOf(instance))
 	local className = instance.ClassName
 
+	beginChange(ctx)
+
 	local ok, err = pcall(function()
-		instance:Destroy()
+		instance.Parent = nil
 	end)
 
 	if not ok then
@@ -415,7 +444,9 @@ function Write.ops.rm(args: Args, ctx)
 
 	ctx.audit(WriteRules.shapeAudit("rm", path, { class = className }))
 
-	return { path = path, class = className, destroyed = true }
+	-- `destroyed` kept for existing callers; the instance is removed, and
+	-- `undo` restores it
+	return { path = path, class = className, destroyed = true, removed = true }
 end
 
 --- `mv {from, to, force?}` — reparent to a destination parent path.
@@ -453,6 +484,7 @@ function Write.ops.mv(args: Args, ctx)
 		)
 	end
 
+	beginChange(ctx)
 	applyProperty(instance, "Parent", newParent)
 
 	local resultPath = (Paths.pathOf(instance))
@@ -509,6 +541,8 @@ function Write.ops.set_attr(args: Args, ctx)
 		invalid("attributes cannot hold Instances")
 	end
 
+	beginChange(ctx)
+
 	local ok, err = pcall(function()
 		instance:SetAttribute(name, decoded)
 	end)
@@ -538,6 +572,8 @@ function Write.ops.rm_attr(args: Args, ctx)
 	if not okRead or existing == nil then
 		error(Error.new(Error.NOT_FOUND, `attribute '{name}' is not set on '{args.path}'`), 0)
 	end
+
+	beginChange(ctx)
 
 	local ok, err = pcall(function()
 		instance:SetAttribute(name, nil)
@@ -624,6 +660,8 @@ function Write.ops.add_tag(args: Args, ctx)
 		return { path = path, tag = tag, added = false, already = true }
 	end
 
+	beginChange(ctx)
+
 	local ok, err = pcall(function()
 		CollectionService:AddTag(instance, tag)
 	end)
@@ -649,6 +687,8 @@ function Write.ops.rm_tag(args: Args, ctx)
 	if not okHas or has ~= true then
 		error(Error.new(Error.NOT_FOUND, `tag '{tag}' is not present on '{args.path}'`), 0)
 	end
+
+	beginChange(ctx)
 
 	local ok, err = pcall(function()
 		CollectionService:RemoveTag(instance, tag)
@@ -729,6 +769,8 @@ function Write.ops.call(args: Args, ctx)
 			decodedArgs[index] = Codec.decode(rawArgs[index], budget)
 		end
 	end
+
+	beginChange(ctx)
 
 	local packed = table.pack(pcall(member, instance, table.unpack(decodedArgs, 1, argCount)))
 

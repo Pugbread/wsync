@@ -1,18 +1,35 @@
 use log::error;
 use multimap::MultiMap;
-use rbx_dom_weak::{types::Ref, Instance, InstanceBuilder, WeakDom};
+use rbx_dom_weak::{
+	types::{Ref, Variant},
+	ustr, Instance, InstanceBuilder, WeakDom,
+};
 use std::{
 	collections::HashMap,
 	path::{Path, PathBuf},
+	sync::Mutex,
 };
 
 use super::{meta::Meta, snapshot::Snapshot};
+
+/// The comparison digest folds CRLF but preserves a lone carriage return.
+/// Bulk transfers have a separate, raw-byte manifest.
+pub fn source_hash(source: &str) -> String {
+	if source.contains('\r') {
+		crate::util::sha256_hex(source.replace("\r\n", "\n").as_bytes())
+	} else {
+		crate::util::sha256_hex(source.as_bytes())
+	}
+}
 
 #[derive(Debug)]
 pub struct Tree {
 	dom: WeakDom,
 	path_to_ids: MultiMap<PathBuf, Ref>,
 	id_to_meta: HashMap<Ref, Meta>,
+	/// Lazy, one digest per live script. Only get_instance_mut exposes
+	/// mutable DOM contents. It invalidates before returning the borrow.
+	source_hashes: Mutex<HashMap<Ref, String>>,
 	/// Bumped on every mutable access. Nothing interprets the value; it only
 	/// answers "has anything changed since I last looked" for the sync base
 	/// writer, which would otherwise rehash the whole tree on every tick
@@ -28,6 +45,7 @@ impl Tree {
 		let mut tree = Self {
 			dom: WeakDom::new(builder),
 			id_to_meta: HashMap::new(),
+			source_hashes: Mutex::new(HashMap::new()),
 			path_to_ids: MultiMap::new(),
 			generation: 0,
 		};
@@ -122,7 +140,36 @@ impl Tree {
 
 	pub fn get_instance_mut(&mut self, id: Ref) -> Option<&mut Instance> {
 		self.generation += 1;
+		self.source_hashes.get_mut().unwrap().remove(&id);
 		self.dom.get_by_ref_mut(id)
+	}
+
+	/// A missing source on a script is the empty string in the sync base.
+	/// As with all other content reads, no generation bump is needed.
+	pub(crate) fn script_hash(&self, id: Ref) -> Option<String> {
+		let instance = self.get_instance(id)?;
+		if !crate::util::is_script(&instance.class) {
+			return None;
+		}
+		let mut hashes = crate::lock!(self.source_hashes);
+		Some(
+			hashes
+				.entry(id)
+				.or_insert_with(|| {
+					let source = match instance.properties.get(&ustr("Source")) {
+						Some(Variant::String(source)) => source.as_str(),
+						_ => "",
+					};
+					source_hash(source)
+				})
+				.clone(),
+		)
+	}
+
+	/// Verification reads the file outside the tree lock. Only borrow a
+	/// digest here if a prior sync already calculated it.
+	pub(crate) fn cached_script_hash(&self, id: Ref) -> Option<String> {
+		crate::lock!(self.source_hashes).get(&id).cloned()
 	}
 
 	pub fn insert_meta(&mut self, id: Ref, meta: Meta) -> Option<Meta> {
@@ -141,25 +188,14 @@ impl Tree {
 		let old_meta = self.id_to_meta.remove(&id);
 
 		if let Some(old_meta) = &old_meta {
-			let removed: Vec<&Path> = old_meta
-				.source
-				.paths()
-				.into_iter()
-				.filter(|&path| !meta.source.paths().contains(&path))
-				.collect();
+			let old = old_meta.source.paths();
+			let new = meta.source.paths();
 
-			let added: Vec<&Path> = meta
-				.source
-				.paths()
-				.into_iter()
-				.filter(|&path| !old_meta.source.paths().contains(&path))
-				.collect();
-
-			for path in removed {
+			for path in old.iter().filter(|path| !new.contains(path)) {
 				Self::unmap_path(&mut self.path_to_ids, path, id);
 			}
 
-			for path in added {
+			for path in new.into_iter().filter(|path| !old.contains(path)) {
 				self.path_to_ids.insert(path.to_owned(), id);
 			}
 		}
@@ -171,6 +207,7 @@ impl Tree {
 
 	pub fn remove_meta(&mut self, id: Ref) -> Option<Meta> {
 		self.generation += 1;
+		self.source_hashes.get_mut().unwrap().remove(&id);
 
 		let meta = self.id_to_meta.remove(&id);
 

@@ -192,6 +192,8 @@ function Meta.ops.capabilities(_args: Args, ctx: Context)
 			},
 			bulk = {
 				sourceReadMaxLen = Bulk.LIMITS.sourceReadMaxLen,
+				sourceReadMaxParts = Bulk.LIMITS.sourceReadMaxParts,
+				sourceReadBatchBytes = Bulk.LIMITS.sourceReadBatchBytes,
 				sourceTtlSeconds = Bulk.LIMITS.sourceTtlSeconds,
 				subtreeMaxNodes = Bulk.LIMITS.subtreeMaxNodes,
 			},

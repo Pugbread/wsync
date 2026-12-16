@@ -117,6 +117,10 @@ pub struct Config {
 	pub auto_open_app_modal: bool,
 	/// Hours a backlog entry is kept before it expires (pinned entries never do)
 	pub backlog_ttl_hours: u64,
+	/// Serve this project exactly the way Rojo 7 does: Rojo's file conventions, disk wins at connect, nothing extra written into the repository. Set it in a team Rojo repository's wsync.toml (`rwsync` does)
+	pub rojo_compat: bool,
+	/// Rojo scope: the Roblox game (universe) ID this repository's place belongs to, so the Studio plugin finds this daemon. Kept in the workspace's wsync.toml because the team's project file is theirs (0 = none; `rwsync daemon start --game-id` sets it)
+	pub rojo_game_id: u64,
 
 	#[serde(skip)]
 	/// Internal
@@ -167,6 +171,8 @@ impl Default for Config {
 			port_scan_max: 7990,
 			auto_open_app_modal: true,
 			backlog_ttl_hours: 24,
+			rojo_compat: false,
+			rojo_game_id: 0,
 
 			kind: ConfigKind::default(),
 		}

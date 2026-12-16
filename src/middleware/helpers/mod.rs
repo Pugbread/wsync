@@ -10,6 +10,11 @@ mod markdown;
 mod mesh_part;
 mod snapshot;
 
+/// Lets this process write MeshPart mesh models for the plugin (serving only)
+pub fn enable_mesh_models() {
+	mesh_part::enable();
+}
+
 #[inline]
 pub fn save_mesh(properties: &Properties) -> Option<String> {
 	let mut properties = properties.clone();

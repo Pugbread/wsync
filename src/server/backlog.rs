@@ -25,6 +25,7 @@ use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+	collections::HashMap,
 	fs,
 	path::{Path, PathBuf},
 	sync::Mutex,
@@ -67,6 +68,10 @@ pub enum Reason {
 	/// place's first connect replaced it with the shared one
 	#[serde(rename = "place-joined")]
 	PlaceJoined,
+	/// Studio's copy of what a Rojo-scope connect (or clash) replaced with
+	/// disk's version — Rojo itself would have discarded it
+	#[serde(rename = "studio-copy")]
+	StudioCopy,
 }
 
 impl Reason {
@@ -75,6 +80,7 @@ impl Reason {
 			Self::InitialSync => "initial-sync",
 			Self::Conflict => "conflict",
 			Self::PlaceJoined => "place-joined",
+			Self::StudioCopy => "studio-copy",
 		}
 	}
 }
@@ -429,21 +435,23 @@ impl BacklogStore {
 			.cloned()
 			.collect();
 
+		// Capturing the same bytes refreshes an entry in place, so index
+		// order alone is not chronological. Rank once, preserving the index
+		// as the tie-breaker, then emit in the original order.
+		let mut order: Vec<_> = (0..entries.len()).collect();
+		order.sort_unstable_by_key(|&index| (entries[index].captured_at, index));
+		let mut versions = HashMap::new();
+		let mut older = vec![0; entries.len()];
+		for index in order {
+			let count = versions.entry(entries[index].path.as_str()).or_insert(0);
+			older[index] = *count;
+			*count += 1;
+		}
+
 		let rendered: Vec<Value> = entries
 			.iter()
-			.enumerate()
-			.map(|(index, entry)| {
-				// Capture order breaks same-second ties
-				let older = entries
-					.iter()
-					.enumerate()
-					.filter(|(other_index, other)| {
-						other.path == entry.path && (other.captured_at, *other_index) < (entry.captured_at, index)
-					})
-					.count();
-
-				entry.to_json(now, ttl, older)
-			})
+			.zip(older)
+			.map(|(entry, count)| entry.to_json(now, ttl, count))
 			.collect();
 
 		json!({
@@ -768,6 +776,31 @@ mod inspection_tests {
 
 		assert_eq!(store.list().len(), 2, "different bytes are a second version");
 		assert_eq!(store.to_json()["entries"][1]["olderVersions"], 1);
+	}
+
+	#[test]
+	fn visible_versions_are_ranked_by_time_then_capture_order_per_path() {
+		let workspace = tempfile::tempdir().unwrap();
+		let store = BacklogStore::load(workspace.path());
+		let now = now_seconds();
+		for (path, captured_at) in [("A", now), ("B", now), ("A", now - 1), ("A", now), ("A", 1)] {
+			lock!(store.entries).push(Entry {
+				id: Uuid::new_v4().to_string(),
+				path: path.into(),
+				reason: Reason::Conflict,
+				captured_at,
+				bytes: 1,
+				pinned: false,
+				captures: 1,
+			});
+		}
+		let listing = store.to_json();
+		let visible = listing["entries"].as_array().unwrap();
+		let ranks: Vec<_> = visible
+			.iter()
+			.map(|entry| entry["olderVersions"].as_u64().unwrap())
+			.collect();
+		assert_eq!(ranks, [1, 0, 0, 2]);
 	}
 
 	#[test]

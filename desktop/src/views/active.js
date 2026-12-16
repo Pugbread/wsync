@@ -48,10 +48,9 @@ export function mountActive(root, api) {
   let received = 0;
   let lastSyncAt = null;
 
-  /** Rendered cards, newest first. */
-  const cards = [];
-  /** Frames waiting for the next animation frame. */
-  let queue = [];
+  // The DOM holds the visible cards. Only pending frames need a ring.
+  const queue = [];
+  let oldest = 0;
   let rafHandle = null;
 
   const statePill = el("span", { class: "chip chip-warn", text: "Waiting for daemon" });
@@ -179,11 +178,11 @@ export function mountActive(root, api) {
   }
 
   function clearFeed() {
-    cards.length = 0;
-    queue = [];
+    queue.length = 0;
+    oldest = 0;
     received = 0;
     stats.actions.textContent = "0";
-    renderFeed();
+    renderEmpty();
   }
 
   // ------------------------------------------------------------- ingest ---
@@ -197,51 +196,53 @@ export function mountActive(root, api) {
       missedWhilePaused += 1;
       return;
     }
-    queue.push(frame);
-    // A hidden window gets no animation frames; without this cap the queue
-    // would grow for as long as the app sits in the background.
-    if (queue.length > FEED_CAPACITY) queue = queue.slice(-FEED_CAPACITY);
+    // A hidden window may receive a long burst before the next paint.
+    if (queue.length < FEED_CAPACITY) {
+      queue.push(frame);
+    } else {
+      queue[oldest] = frame;
+      oldest = (oldest + 1) % FEED_CAPACITY;
+    }
     if (rafHandle === null) rafHandle = requestAnimationFrame(flush);
   }
 
   function flush() {
     rafHandle = null;
     if (queue.length === 0) return;
-    const batch = queue;
-    queue = [];
-
-    for (const frame of batch) {
-      received += 1;
-      const card = formatEvent(frame);
+    const batch = [];
+    for (let i = 0; i < queue.length; i += 1) {
+      const card = formatEvent(queue[(oldest + i) % queue.length]);
       if (card.category === "sync" || card.category === "syncback") lastSyncAt = card.at;
-      cards.unshift(card);
+      batch.push(renderCard(card));
     }
-    if (cards.length > FEED_CAPACITY) cards.length = FEED_CAPACITY;
+    queue.length = 0;
+    oldest = 0;
 
+    // Keep existing cards and their expanded details intact. Work per
+    // paint is proportional to the new events, even with a full feed.
+    if (received === 0) feed.replaceChildren();
+    feed.prepend(...batch.reverse());
+    while (feed.childElementCount > FEED_CAPACITY) feed.lastElementChild.remove();
+    received += batch.length;
     stats.actions.textContent = String(received);
     stats.lastSync.textContent = lastSyncAt ? clockTime(lastSyncAt) : "—";
-    renderFeed();
   }
 
   // ----------------------------------------------------------- rendering ---
 
-  function renderFeed() {
-    if (cards.length === 0) {
-      const link = api.getLinkState();
-      feed.replaceChildren(
-        link?.state === "live"
-          ? emptyPanel(
-              "Connected — nothing has happened yet",
-              "The daemon is live. Edit a file, or change something in Studio, and it lands here.",
-            )
-          : emptyPanel(
-              "No activity yet",
-              "Serve a project to open the daemon's event feed. Connect Studio and every change either side makes shows up here.",
-            ),
-      );
-      return;
-    }
-    feed.replaceChildren(...cards.map(renderCard));
+  function renderEmpty() {
+    const link = api.getLinkState();
+    feed.replaceChildren(
+      link?.state === "live"
+        ? emptyPanel(
+            "Connected — nothing has happened yet",
+            "The daemon is live. Edit a file, or change something in Studio, and it lands here.",
+          )
+        : emptyPanel(
+            "No activity yet",
+            "Serve a project to open the daemon's event feed. Connect Studio and every change either side makes shows up here.",
+          ),
+    );
   }
 
   function emptyPanel(title, body) {
@@ -319,13 +320,13 @@ export function mountActive(root, api) {
     api.onBus("plugin", renderPlugin),
     api.onBus("link", () => {
       renderPill();
-      if (cards.length === 0) renderFeed();
+      if (received === 0) renderEmpty();
     }),
   ];
 
   refreshContext();
   renderPill();
-  renderFeed();
+  renderEmpty();
 
   const link = api.getLinkState();
   api.setStatus(

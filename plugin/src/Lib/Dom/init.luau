@@ -2,7 +2,7 @@ local database = require(script.database)
 local Error = require(script.Error)
 local PropertyDescriptor = require(script.PropertyDescriptor)
 
-local function findCanonicalPropertyDescriptor(className, propertyName)
+local function resolveDescriptor(className, propertyName)
 	local currentClassName = className
 
 	repeat
@@ -37,7 +37,36 @@ local function findCanonicalPropertyDescriptor(className, propertyName)
 	return nil
 end
 
+-- The shipped reflection database is immutable. Cache only successful
+-- lookups so arbitrary property names never grow the index. Descriptors
+-- contain metadata alone and still read the given instance on every call.
+local descriptors = {}
+local defaults = {}
+
+local function findCanonicalPropertyDescriptor(className, propertyName)
+	local class = descriptors[className]
+	local descriptor = class and class[propertyName]
+	if descriptor then
+		return descriptor
+	end
+
+	descriptor = resolveDescriptor(className, propertyName)
+	if descriptor then
+		if not class then
+			class = {}
+			descriptors[className] = class
+		end
+		class[propertyName] = table.freeze(descriptor)
+	end
+	return descriptor
+end
+
 local function getDefaultProperties(className)
+	local cached = defaults[className]
+	if cached then
+		return cached
+	end
+
 	local class = database.Classes[className]
 	local properties = {}
 
@@ -57,6 +86,7 @@ local function getDefaultProperties(className)
 		end
 	end
 
+	defaults[className] = table.freeze(properties)
 	return properties
 end
 

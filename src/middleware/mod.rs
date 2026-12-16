@@ -15,7 +15,7 @@ use std::{
 use self::data::DataSnapshot;
 use crate::{
 	core::{
-		meta::{Context, Source},
+		meta::{Context, ResolvedSyncRule, Source},
 		snapshot::Snapshot,
 	},
 	crash_handler::{self, Breadcrumb},
@@ -55,6 +55,9 @@ pub mod yaml;
 ///
 /// RunContext = Plugin has no suffix; it falls back to `.server.luau` with
 /// the RunContext preserved in the instance-data sidecar.
+///
+/// Rojo scope maps Rojo's own suffixes onto these variants instead (see
+/// `constants::rojo_sync_rules`), plus `PluginScript` for Rojo's `.plugin`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Middleware {
 	Project,
@@ -65,6 +68,8 @@ pub enum Middleware {
 	LocalScript,
 	RunServerScript,
 	ModuleScript,
+	/// Rojo's `.plugin.luau`: `Script`, RunContext = Plugin (Rojo scope only)
+	PluginScript,
 
 	StringValue,
 	RichStringValue,
@@ -96,7 +101,8 @@ impl Middleware {
 			| Middleware::ClientScript
 			| Middleware::LocalScript
 			| Middleware::RunServerScript
-			| Middleware::ModuleScript => luau::read_luau(path, vfs, self.clone().into()),
+			| Middleware::ModuleScript
+			| Middleware::PluginScript => luau::read_luau(path, vfs, self.clone().into()),
 			//
 			Middleware::StringValue => txt::read_txt(path, vfs),
 			Middleware::RichStringValue => md::read_md(path, vfs),
@@ -132,7 +138,8 @@ impl Middleware {
 			| Middleware::ClientScript
 			| Middleware::LocalScript
 			| Middleware::RunServerScript
-			| Middleware::ModuleScript => luau::write_luau(properties, path, vfs),
+			| Middleware::ModuleScript
+			| Middleware::PluginScript => luau::write_luau(properties, path, vfs),
 			Middleware::StringValue => txt::write_txt(properties, path, vfs),
 			Middleware::LocalizationTable => csv::write_csv(properties, path, vfs),
 			// TODO: Add support for other middleware
@@ -187,6 +194,83 @@ impl Middleware {
 	}
 }
 
+impl Middleware {
+	/// The middleware that names a file for this class in `context`'s scope.
+	/// Rojo scope follows Rojo's conventions (see [`Middleware::from_class_rojo`]);
+	/// every other scope uses WSync's suffix scheme ([`Middleware::from_class`])
+	pub fn from_class_in(context: &Context, class: &str, properties: Option<&mut Properties>) -> Option<Self> {
+		if context.scope().is_rojo() {
+			Self::from_class_rojo(class, properties, context.emit_legacy_scripts())
+		} else {
+			Self::from_class(class, properties)
+		}
+	}
+
+	/// Rojo 7's file form for a script class: the inverse of
+	/// `constants::rojo_sync_rules`. A RunContext the suffix cannot encode
+	/// stays in `properties` for the `.meta.json` beside the file — Rojo
+	/// applies that over the suffix's own RunContext, exactly as a teammate's
+	/// hand-written meta file would. A `LocalScript` has no file form when
+	/// `emitLegacyScripts` is off (Rojo's `.client` then means a RunContext
+	/// script, and adjacent metadata cannot change the class): `None`, so it
+	/// stays in Studio.
+	pub fn from_class_rojo(
+		class: &str,
+		properties: Option<&mut Properties>,
+		emit_legacy_scripts: bool,
+	) -> Option<Self> {
+		match class {
+			"ModuleScript" => Some(Middleware::ModuleScript),
+			"LocalScript" => emit_legacy_scripts.then_some(Middleware::LocalScript),
+			"Script" => {
+				// `.server` and the RunContext reading it back gives
+				let (server, server_run_context) = if emit_legacy_scripts {
+					(Middleware::ServerScript, 0)
+				} else {
+					(Middleware::RunServerScript, 1)
+				};
+
+				let Some(properties) = properties else {
+					return Some(server);
+				};
+
+				let run_context = match properties.get(&ustr("RunContext")) {
+					Some(Variant::Enum(run_context)) => run_context.to_u32(),
+					// No RunContext reported: the class default, Legacy
+					_ => 0,
+				};
+
+				let middleware = match run_context {
+					3 => Middleware::PluginScript,
+					2 if !emit_legacy_scripts => Middleware::ClientScript,
+					_ => server,
+				};
+
+				let encoded = match middleware {
+					Middleware::PluginScript => 3,
+					Middleware::ClientScript => 2,
+					_ => server_run_context,
+				};
+
+				if run_context == encoded {
+					properties.remove(&ustr("RunContext"));
+				} else {
+					properties.insert(ustr("RunContext"), Variant::Enum(Enum::from_u32(run_context)));
+				}
+
+				Some(middleware)
+			}
+			_ => None,
+		}
+	}
+}
+
+/// Turns on the MeshPart mesh models only a serving daemon's plugin reads
+/// (see `helpers::mesh_part`). Call before the first snapshot
+pub fn enable_mesh_models() {
+	helpers::enable_mesh_models();
+}
+
 /// Whether a resolved sync rule may produce an instance under this context's
 /// scope (Design §7.0). Code scope reads project files, `.luau` sources and
 /// the instance-data sidecars that identify them — every other file is
@@ -203,7 +287,8 @@ fn scope_allows_rule(context: &Context, middleware: &Middleware, path: &Path) ->
 		| Middleware::ClientScript
 		| Middleware::LocalScript
 		| Middleware::RunServerScript
-		| Middleware::ModuleScript => path.extension().is_some_and(|extension| extension == "luau"),
+		| Middleware::ModuleScript
+		| Middleware::PluginScript => path.extension().is_some_and(|extension| extension == "luau"),
 		_ => false,
 	}
 }
@@ -418,19 +503,34 @@ fn snapshot_path(path: &Path, context: &Context, vfs: &Vfs, redirect: bool) -> R
 
 /// Snapshot of an entry `layout::read_layout` returned as a child: already
 /// known to be projected, not an init file and not shadowed
-fn snapshot_child(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
-	if !vfs.exists(path) {
+fn snapshot_child(
+	path: &Path,
+	context: &Context,
+	vfs: &Vfs,
+	kind: &layout::ChildKind,
+	no_sidecars: bool,
+) -> Result<Option<Snapshot>> {
+	let _frame = SnapshotFrame::enter(path, || format!("snapshotting {}", path.display()))?;
+
+	let result = match kind {
+		layout::ChildKind::File(Some(rule)) => snapshot_file(path, context, vfs, rule, no_sidecars),
+		layout::ChildKind::File(None) => return Ok(None),
+		layout::ChildKind::Directory => snapshot_dir(path, context, vfs),
+		layout::ChildKind::Unknown if vfs.is_file(path) => new_snapshot_file(path, context, vfs),
+		layout::ChildKind::Unknown if vfs.exists(path) => snapshot_dir(path, context, vfs),
+		layout::ChildKind::Unknown => {
+			vfs.unwatch(path)?;
+			return Ok(None);
+		}
+	};
+
+	// A save may rename or remove a listed entry before we open it. Only
+	// pay for a second metadata check on error. Preserve parse/read errors.
+	if result.is_err() && !vfs.exists(path) {
 		vfs.unwatch(path)?;
 		return Ok(None);
 	}
-
-	let _frame = SnapshotFrame::enter(path, || format!("snapshotting {}", path.display()))?;
-
-	if vfs.is_file(path) {
-		new_snapshot_file(path, context, vfs)
-	} else {
-		snapshot_dir(path, context, vfs)
-	}
+	result
 }
 
 /// Create a snapshot of a directory: the instance its winning init file
@@ -455,28 +555,36 @@ fn snapshot_dir(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snap
 /// Create a snapshot of a regular file,
 /// example: `foo/bar.luau`
 fn new_snapshot_file(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
-	if let Some((_, resolved)) = layout::file_rule(path, context) {
-		let middleware = resolved.middleware;
-		let name = resolved.name;
+	let Some((_, rule)) = layout::file_rule(path, context) else {
+		return Ok(None);
+	};
+	snapshot_file(path, context, vfs, &rule, false)
+}
 
-		let mut snapshot = middleware.read(path, context, vfs)?;
+fn snapshot_file(
+	path: &Path,
+	context: &Context,
+	vfs: &Vfs,
+	rule: &ResolvedSyncRule,
+	no_sidecars: bool,
+) -> Result<Option<Snapshot>> {
+	let mut snapshot = rule.middleware.read(path, context, vfs)?;
 
-		if middleware != Middleware::Project {
-			snapshot.set_name(&name);
-			snapshot.meta.set_context(context);
-			snapshot.meta.set_source(Source::file(path));
-		} else if snapshot.class == "Folder" && snapshot.children.is_empty() {
-			return Ok(None);
-		}
+	if rule.middleware != Middleware::Project {
+		snapshot.set_name(&rule.name);
+		snapshot.meta.set_context(context);
+		snapshot.meta.set_source(Source::file(path));
+	} else if snapshot.class == "Folder" && snapshot.children.is_empty() {
+		return Ok(None);
+	}
 
-		if let Some(instance_data) = get_instance_data(&name, Some(&snapshot.class), path, context, vfs)? {
+	if !no_sidecars {
+		if let Some(instance_data) = get_instance_data(&rule.name, Some(&snapshot.class), path, false, context, vfs)? {
 			snapshot.apply_data(instance_data);
 		}
-
-		Ok(Some(snapshot))
-	} else {
-		Ok(None)
 	}
+
+	Ok(Some(snapshot))
 }
 
 /// Create a snapshot of a directory from one of its init files,
@@ -521,16 +629,12 @@ fn snapshot_init(
 			}
 		};
 
-		for entry in &layout.children {
-			if let Some(child_snapshot) = snapshot_child(entry, context, vfs)? {
-				snapshot.add_child(child_snapshot);
-			}
-		}
+		dir::read_children(&mut snapshot, &layout.children, Some(layout), context, vfs)?;
 	} else if snapshot.class == "Folder" && snapshot.children.is_empty() {
 		return Ok(None);
 	}
 
-	if let Some(instance_data) = get_instance_data(name, Some(&snapshot.class), dir, context, vfs)? {
+	if let Some(instance_data) = get_instance_data(name, Some(&snapshot.class), dir, true, context, vfs)? {
 		snapshot.apply_data(instance_data);
 	}
 
@@ -558,16 +662,21 @@ fn dir_container_class(name: &str) -> Option<&'static str> {
 /// Create snapshot of a directory,
 /// example: `foo/bar`
 fn new_snapshot_dir(path: &Path, layout: &layout::DirLayout, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
-	let mut snapshot = dir::read_dir(path, &layout.children, context, vfs)?;
+	let mut snapshot = dir::read_folder(path, &layout.children, Some(layout), context, vfs)?;
 
-	if let Some(class) = dir_container_class(&snapshot.name) {
+	// Rojo makes every plain directory a Folder; its project node supplies
+	// the container class instead
+	if let Some(class) = dir_container_class(&snapshot.name).filter(|_| !context.scope().is_rojo()) {
 		snapshot.set_class(class);
 	}
 
 	// A data sidecar still wins: it is the explicit statement of what the
 	// instance is, and this inference is only a default
-	if let Some(instance_data) = get_instance_data(&snapshot.name, Some(&snapshot.class), path, context, vfs)? {
-		snapshot.apply_data(instance_data);
+	if !layout.no_sidecars {
+		if let Some(instance_data) = get_instance_data(&snapshot.name, Some(&snapshot.class), path, true, context, vfs)?
+		{
+			snapshot.apply_data(instance_data);
+		}
 	}
 
 	Ok(Some(snapshot))
@@ -577,6 +686,7 @@ fn get_instance_data(
 	name: &str,
 	class: Option<&str>,
 	path: &Path,
+	is_dir: bool,
 	context: &Context,
 	vfs: &Vfs,
 ) -> Result<Option<DataSnapshot>> {
@@ -584,7 +694,7 @@ fn get_instance_data(
 	// state a suffix cannot encode (attributes, tags, RunContext.Plugin), or
 	// those instances re-flag the connect-time review forever
 	for sync_rule in context.sync_rules_of_type(&Middleware::InstanceData, false) {
-		if let Some(data_path) = sync_rule.locate(path, name, vfs.is_dir(path)) {
+		if let Some(data_path) = sync_rule.locate(path, name, is_dir) {
 			if vfs.exists(&data_path) {
 				let data = data::read_data(&data_path, class, vfs).with_desc(|| {
 					format!(
@@ -705,6 +815,7 @@ mod tests {
 				ScriptType::Client => ("Script", Some(2)),
 				ScriptType::Local => ("LocalScript", None),
 				ScriptType::Module => ("ModuleScript", None),
+				ScriptType::Plugin => ("Script", Some(3)),
 			};
 			assert_eq!(read_class, class, "{middleware:?}");
 			assert_eq!(read_run_context, run_context, "{middleware:?}");
@@ -726,6 +837,133 @@ mod tests {
 				"{middleware:?} must be its own inverse"
 			);
 		}
+	}
+
+	// ------------------------------------------------------------ Rojo scope --
+
+	/// Rojo 7's rule table, read direction: what each file name becomes
+	#[test]
+	fn rojo_suffixes_resolve_exactly_as_rojo_reads_them() {
+		use crate::constants::rojo_sync_rules;
+
+		let resolve = |legacy: bool, file: &str| -> Option<(Middleware, String)> {
+			rojo_sync_rules(legacy)
+				.iter()
+				.find_map(|rule| rule.resolve(Path::new(file)))
+				.map(|resolved| (resolved.middleware, resolved.name))
+		};
+
+		for (file, middleware, name) in [
+			("Foo.server.luau", Middleware::ServerScript, "Foo"),
+			("Foo.client.luau", Middleware::LocalScript, "Foo"),
+			("Foo.plugin.luau", Middleware::PluginScript, "Foo"),
+			("Foo.server.lua", Middleware::ServerScript, "Foo"),
+			("Foo.luau", Middleware::ModuleScript, "Foo"),
+			("Foo.lua", Middleware::ModuleScript, "Foo"),
+			// WSync's own suffixes mean nothing to Rojo: plain modules
+			("Foo.local.luau", Middleware::ModuleScript, "Foo.local"),
+			("Foo.runserver.luau", Middleware::ModuleScript, "Foo.runserver"),
+			("init.test.luau", Middleware::ModuleScript, "init.test"),
+			("wally.toml", Middleware::TomlModule, "wally"),
+			("Foo.data.json", Middleware::JsonModule, "Foo.data"),
+			("Foo.model.json", Middleware::JsonModel, "Foo"),
+			("Nav.rbxmx", Middleware::RbxmxModel, "Nav"),
+			("Notes.txt", Middleware::StringValue, "Notes"),
+		] {
+			assert_eq!(
+				resolve(true, file),
+				Some((middleware, name.to_owned())),
+				"{file} under emitLegacyScripts"
+			);
+		}
+
+		for file in ["Foo.meta.json", "README.md", "index.d.ts", "LICENSE", "Foo.msgpack"] {
+			assert_eq!(resolve(true, file), None, "Rojo ignores {file}");
+		}
+
+		assert_eq!(
+			resolve(false, "Foo.server.luau").map(|(middleware, _)| middleware),
+			Some(Middleware::RunServerScript)
+		);
+		assert_eq!(
+			resolve(false, "Foo.client.luau").map(|(middleware, _)| middleware),
+			Some(Middleware::ClientScript)
+		);
+	}
+
+	/// Rojo's directory init order: a module `init.luau` outranks every
+	/// script init, the reverse of WSync's own order
+	#[test]
+	fn rojo_init_files_rank_in_rojos_order() {
+		use crate::constants::rojo_sync_rules;
+
+		let rank = |file: &str| -> usize {
+			rojo_sync_rules(true)
+				.iter()
+				.position(|rule| rule.resolve_child(&Path::new("Dir").join(file)).is_some())
+				.unwrap_or_else(|| panic!("{file} is no init file"))
+		};
+
+		assert!(rank("default.project.json") < rank("init.luau"));
+		assert!(rank("init.luau") < rank("init.lua"));
+		assert!(rank("init.lua") < rank("init.server.luau"));
+		assert!(rank("init.server.lua") < rank("init.client.luau"));
+		assert!(rank("init.client.lua") < rank("init.plugin.lua"));
+		assert!(rank("init.plugin.luau") < rank("init.csv"));
+
+		for file in ["init.txt", "init.json", "init.rbxm", "init.local.luau", ".src.luau"] {
+			assert!(
+				!rojo_sync_rules(true)
+					.iter()
+					.any(|rule| rule.resolve_child(&Path::new("Dir").join(file)).is_some()),
+				"Rojo has no {file} init form"
+			);
+		}
+	}
+
+	/// Write direction: the file form Rojo reads back as the same class and
+	/// RunContext, with the RunContext a suffix cannot say left for the meta
+	#[test]
+	fn rojo_class_forms_read_back_as_the_same_script() {
+		use rbx_dom_weak::types::{Enum, Variant};
+
+		let form = |class: &str, run_context: Option<u32>, legacy: bool| -> (Option<Middleware>, Option<u32>) {
+			let mut properties = Properties::new();
+
+			if let Some(run_context) = run_context {
+				properties.insert(ustr("RunContext"), Variant::Enum(Enum::from_u32(run_context)));
+			}
+
+			let middleware = Middleware::from_class_rojo(class, Some(&mut properties), legacy);
+			let left = match properties.get(&ustr("RunContext")) {
+				Some(Variant::Enum(value)) => Some(value.to_u32()),
+				_ => None,
+			};
+
+			(middleware, left)
+		};
+
+		// emitLegacyScripts (Rojo's default)
+		assert_eq!(form("ModuleScript", None, true), (Some(Middleware::ModuleScript), None));
+		assert_eq!(form("LocalScript", None, true), (Some(Middleware::LocalScript), None));
+		assert_eq!(form("Script", Some(0), true), (Some(Middleware::ServerScript), None));
+		assert_eq!(form("Script", Some(1), true), (Some(Middleware::ServerScript), Some(1)));
+		assert_eq!(form("Script", Some(2), true), (Some(Middleware::ServerScript), Some(2)));
+		assert_eq!(form("Script", Some(3), true), (Some(Middleware::PluginScript), None));
+
+		// emitLegacyScripts off
+		assert_eq!(
+			form("Script", Some(0), false),
+			(Some(Middleware::RunServerScript), Some(0))
+		);
+		assert_eq!(
+			form("Script", Some(1), false),
+			(Some(Middleware::RunServerScript), None)
+		);
+		assert_eq!(form("Script", Some(2), false), (Some(Middleware::ClientScript), None));
+		assert_eq!(form("LocalScript", None, false), (None, None), "no file form");
+
+		assert_eq!(form("Part", None, true), (None, None));
 	}
 
 	// ------------------------------------------------ layout and depth guard --
@@ -791,6 +1029,52 @@ mod tests {
 			.collect();
 		names.sort();
 		names
+	}
+
+	#[test]
+	fn a_directory_walk_rechecks_sidecars_and_custom_templates() {
+		use crate::core::meta::SyncRule;
+		let (_dir, root) = fixture(SRC_TREE, &[("src/One.two.luau", "return 1")]);
+		let src = root.join("src");
+		let mut project = Project::load(&root.join("default.project.json")).unwrap();
+		let vfs = Vfs::new(false);
+		let context = Meta::from_project(&project).context;
+		let read = |context: &Context| new_snapshot(&src, context, &vfs).unwrap().unwrap().children.remove(0);
+
+		let first = read(&context);
+		assert_eq!(first.name, "One.two");
+		assert!(!first.meta.keep_unknowns);
+		assert!(layout::read_layout(&src, &context, &vfs).unwrap().no_sidecars);
+		let sidecar = src.join("One.two.meta.json");
+		fs::write(&sidecar, r#"{"keepUnknowns":true}"#).unwrap();
+		assert!(read(&context).meta.keep_unknowns);
+		fs::rename(&sidecar, src.join("One.two.settings")).unwrap();
+		assert!(!read(&context).meta.keep_unknowns);
+
+		project.sync_rules = vec![
+			SyncRule::new(Middleware::ModuleScript).with_pattern("*.luau"),
+			SyncRule::new(Middleware::InstanceData).with_pattern("*.settings"),
+		];
+		let custom = Meta::from_project(&project).context;
+		assert!(!layout::read_layout(&src, &custom, &vfs).unwrap().no_sidecars);
+		assert!(read(&custom).meta.keep_unknowns);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn typed_listings_follow_file_symlinks_and_skip_dangling_links() {
+		use std::os::unix::fs::symlink;
+		let (_dir, root) = fixture(SRC_TREE, &[("src/Source.luau", "return 1")]);
+		symlink("Source.luau", root.join("src/Alias.luau")).unwrap();
+		symlink("Missing.luau", root.join("src/Dangling.luau")).unwrap();
+		let snapshot = snapshot_on_processor_stack(&root).unwrap().unwrap();
+		assert_eq!(
+			names(service(&snapshot)),
+			vec![
+				("Alias".into(), "ModuleScript".into()),
+				("Source".into(), "ModuleScript".into())
+			]
+		);
 	}
 
 	/// The incident: `init.client.luau` beside `init.luau` recursed until the

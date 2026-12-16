@@ -2,11 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::{
 	fmt::Display,
 	path::{Path, PathBuf},
+	sync::{Arc, LazyLock},
 };
 
 use crate::{
 	config::Config,
-	constants::{default_sync_rules, RUNTIME_DIRS},
+	constants::{default_sync_rules, rojo_sync_rules, RUNTIME_DIRS},
 	ext::PathExt,
 	glob::Glob,
 	middleware::Middleware,
@@ -285,11 +286,25 @@ impl SyncRule {
 	}
 
 	pub fn resolve(&self, path: &Path) -> Option<ResolvedSyncRule> {
+		self.resolve_path(path, false)
+	}
+
+	pub(crate) fn resolve_path(&self, path: &Path, known_file: bool) -> Option<ResolvedSyncRule> {
 		if let Some(pattern) = &self.pattern {
 			if pattern.matches_path(path) && !self.is_excluded(path) && self.middleware != Middleware::InstanceData {
 				return Some(ResolvedSyncRule {
 					middleware: self.middleware.clone(),
-					name: self.get_name(path),
+					// get_stem probes the filesystem to distinguish a dotted
+					// folder. A typed listing established that distinction.
+					name: if known_file && self.suffix.is_none() {
+						path.file_stem()
+							.unwrap_or_default()
+							.to_str()
+							.unwrap_or_default()
+							.to_owned()
+					} else {
+						self.get_name(path)
+					},
 				});
 			}
 		}
@@ -298,10 +313,12 @@ impl SyncRule {
 	}
 
 	pub fn resolve_child(&self, path: &Path) -> Option<ResolvedSyncRule> {
-		if let Some(child_pattern) = &self.child_pattern {
-			let stripped_path = path.strip_prefix(path.get_parent()).unwrap();
+		self.resolve_child_named(path, Path::new(path.file_name().unwrap_or_default()))
+	}
 
-			if child_pattern.matches_path(stripped_path)
+	pub(crate) fn resolve_child_named(&self, path: &Path, file_name: &Path) -> Option<ResolvedSyncRule> {
+		if let Some(child_pattern) = &self.child_pattern {
+			if child_pattern.matches_path(file_name)
 				&& !self.is_excluded(path)
 				&& self.middleware != Middleware::InstanceData
 			{
@@ -384,48 +401,80 @@ impl SyncbackFilter {
 	}
 
 	pub fn matches_name(&self, name: &str) -> bool {
-		self.ignore_names.contains(&name.to_owned())
+		self.ignore_names.iter().any(|value| value == name)
 	}
 
 	pub fn matches_class(&self, class: &str) -> bool {
-		self.ignore_classes.contains(&class.to_owned())
+		self.ignore_classes.iter().any(|value| value == class)
 	}
 
 	pub fn matches_property(&self, property: &str) -> bool {
-		self.ignore_properties.contains(&property.to_owned())
+		self.ignore_properties.iter().any(|value| value == property)
 	}
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Context {
+	// Every instance in a project uses the same compiled globs and filters.
+	// Nested projects can still inherit scope independently.
+	rules: Arc<ProjectRules>,
+	scope: Scope,
+	emit_legacy_scripts: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ProjectRules {
 	/// Rules that define how files are synced
 	sync_rules: Vec<SyncRule>,
 	/// Rules that define which files are ignored
 	ignore_rules: Vec<IgnoreRule>,
 	/// Filter which ignores specific instances and properties
 	syncback_filter: SyncbackFilter,
-	/// The project's sync scope (Design §7.0). Placeholder contexts default
-	/// to `Full` (today's behavior); every project-derived context carries
-	/// the project's real scope and children inherit it
-	scope: Scope,
 }
 
 impl Context {
 	fn new() -> Self {
+		static EMPTY: LazyLock<Arc<ProjectRules>> = LazyLock::new(Arc::default);
 		Self {
-			sync_rules: Vec::new(),
-			ignore_rules: Vec::new(),
-			syncback_filter: SyncbackFilter::default(),
+			rules: Arc::clone(&EMPTY),
 			scope: Scope::Full,
+			emit_legacy_scripts: true,
 		}
 	}
 
-	pub fn sync_rules(&self) -> &Vec<SyncRule> {
-		if self.sync_rules.is_empty() {
-			default_sync_rules()
-		} else {
-			&self.sync_rules
+	/// A conservative watcher filter for the built-in filename rules.
+	/// Include data sidecars, which `resolve` deliberately omits. Custom
+	/// rules can locate data by template, so always re-read those projects.
+	pub(crate) fn may_project_file(&self, name: &str) -> bool {
+		if !self.rules.sync_rules.is_empty() {
+			return true;
 		}
+		let lower = name.to_ascii_lowercase();
+		self.sync_rules().iter().any(|rule| {
+			rule.pattern
+				.iter()
+				.chain(&rule.child_pattern)
+				.any(|pattern| pattern.matches(name) || (name != lower && pattern.matches(&lower)))
+		})
+	}
+
+	pub(crate) fn uses_builtin_rules(&self) -> bool {
+		self.rules.sync_rules.is_empty()
+	}
+
+	pub fn sync_rules(&self) -> &Vec<SyncRule> {
+		if !self.rules.sync_rules.is_empty() {
+			&self.rules.sync_rules
+		} else if self.scope.is_rojo() {
+			rojo_sync_rules(self.emit_legacy_scripts)
+		} else {
+			default_sync_rules()
+		}
+	}
+
+	/// Rojo's `emitLegacyScripts` for the project file this context came from
+	pub fn emit_legacy_scripts(&self) -> bool {
+		self.emit_legacy_scripts
 	}
 
 	pub fn sync_rules_of_type(&self, middleware: &Middleware, syncback: bool) -> Vec<&SyncRule> {
@@ -456,11 +505,11 @@ impl Context {
 	}
 
 	pub fn ignore_rules(&self) -> &Vec<IgnoreRule> {
-		&self.ignore_rules
+		&self.rules.ignore_rules
 	}
 
 	pub fn syncback_filter(&self) -> &SyncbackFilter {
-		&self.syncback_filter
+		&self.rules.syncback_filter
 	}
 
 	pub fn scope(&self) -> Scope {
@@ -537,10 +586,13 @@ impl Meta {
 		}
 
 		let context = Context {
-			sync_rules: project.sync_rules.clone(),
-			ignore_rules: IgnoreRule::from_globs(ignore_globs, project.workspace_dir.clone()),
-			syncback_filter,
+			rules: Arc::new(ProjectRules {
+				sync_rules: project.sync_rules.clone(),
+				ignore_rules: IgnoreRule::from_globs(ignore_globs, project.workspace_dir.clone()),
+				syncback_filter,
+			}),
 			scope: project.scope(),
+			emit_legacy_scripts: project.emit_legacy_scripts(),
 		};
 
 		Self {

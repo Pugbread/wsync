@@ -30,40 +30,48 @@ function Changes:remove(object: Types.Ref | Instance)
 	table.insert(self.removals, object)
 end
 
-function Changes:join(other: Types.Changes, check: boolean?)
-	for _, addition in other.additions do
-		if check then
-			self:removePrevious("additions", addition.id)
-		end
+function Changes:join(other: Types.Changes)
+	table.move(other.additions, 1, #other.additions, #self.additions + 1, self.additions)
+	table.move(other.updates, 1, #other.updates, #self.updates + 1, self.updates)
+	table.move(other.removals, 1, #other.removals, #self.removals + 1, self.removals)
+end
 
-		self:add(addition)
+-- Resolve duplicates once per flush. Scanning backwards keeps the last
+-- event for each ref, in the order those last events arrived. Buffer keys
+-- must compare by bytes even if each event supplied a different buffer.
+local function keepLast(items: { any }, removals: boolean)
+	local count = #items
+	if count < 2 then
+		return
 	end
 
-	for _, update in other.updates do
-		if check then
-			self:removePrevious("updates", update.id)
+	local seen = {}
+	local first = count + 1
+	for i = count, 1, -1 do
+		local item = items[i]
+		local id = if removals then item else item.id
+		local key = if typeof(id) == "buffer" then buffer.tostring(id) else id
+		if not seen[key] then
+			seen[key] = true
+			first -= 1
+			if first ~= i then
+				items[first] = item
+			end
 		end
-
-		self:update(update)
 	end
 
-	for _, removal in other.removals do
-		if check then
-			self:removePrevious("removals", removal)
+	if first > 1 then
+		table.move(items, first, count, 1)
+		for i = count - first + 2, count do
+			items[i] = nil
 		end
-
-		self:remove(removal)
 	end
 end
 
-function Changes:removePrevious(kind: "additions" | "updates" | "removals", id: Types.Ref)
-	local changeId = buffer.tostring(id)
-
-	for index, change in self[kind] do
-		if buffer.tostring(kind == "removals" and change or change.id) == changeId then
-			table.remove(self[kind], index)
-		end
-	end
+function Changes:coalesce()
+	keepLast(self.additions, false)
+	keepLast(self.updates, false)
+	keepLast(self.removals, true)
 end
 
 function Changes:total(): number

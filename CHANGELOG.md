@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Rojo scope (`rwsync`).** Serves a team's Rojo 7 repository exactly the way
+  Rojo does, so the repository only changes when its files are edited and
+  commits made beside a WSync session are indistinguishable from a teammate's.
+  Opt-in only: it is on solely for the `rwsync` entry point (a copy of the
+  binary under that name) or `rojo_compat = true` in that project's own
+  `wsync.toml` (never the global config), and it refuses any project file with
+  WSync's `scope` field — a WSync project is never served in Rojo scope. The
+  team's project file stays untouched; the game the checkout serves (what the
+  plugin's strict GameId match needs) is recorded as `rojo_game_id` in the
+  local `wsync.toml` by `rwsync daemon start --game-id`. Rojo's own file conventions project to
+  Studio — `$className` beside `$path`, `.client` = `LocalScript` (honoring
+  `emitLegacyScripts`), `.plugin`, Rojo's init order and
+  `$ignoreUnknownInstances` defaults, no `.local`/`.runserver`/`.md`/
+  `.data.json` forms; a build and a sourcemap of a real team repository match
+  `rojo build`/`rojo sourcemap` instance for instance. Sync is one-way, disk →
+  Studio: the plugin runs no watcher and the daemon ignores Studio pushes. A
+  connect lets disk win every difference, as Rojo's does, and keeps Studio's
+  copy of every script it overwrites or deletes in the backlog first (in Rojo's
+  file forms). WSync's own files (`wsync.toml`, `wsync.md`, `.wsync-backups/`,
+  and the agent docs when the team does not track them) go to
+  `.git/info/exclude`; agent docs describe Rojo's conventions, say that Studio
+  edits never reach disk, and tell agents to run `rwsync`. The Studio plugin
+  learns the `rojo` hello scope: one-way, no prompts, no reset of properties
+  the disk does not name — and never connects to a Rojo-scope daemon on its
+  own: AutoConnect/AutoReconnect stop at "[ROJO IDENTIFIED]" with a Connect
+  button, and only a click connects (the Connected page keeps the tag)
+
 ### Fixed
 
 - Windows: the first connect of an additional place failed with "has no file in

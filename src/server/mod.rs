@@ -9,7 +9,7 @@ use derive_from_one::FromOne;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::{
-	net::{TcpListener, ToSocketAddrs},
+	net::{SocketAddr, TcpListener, ToSocketAddrs},
 	path::PathBuf,
 	sync::Arc,
 	time::Duration,
@@ -147,6 +147,7 @@ pub struct AppState {
 	divergence: Arc<divergence::Divergence>,
 	backlog: Arc<backlog::BacklogStore>,
 	sync_base: Arc<sync_base::SyncBase>,
+	snapshot_cache: Arc<snapshot_json::RootCache>,
 	crash_guard: Arc<crash_guard::CrashGuard>,
 	audit: Arc<audit::WritesLog>,
 }
@@ -240,6 +241,12 @@ impl Server {
 			(project.workspace_dir.clone(), project.state_dir())
 		};
 
+		// A team Rojo repository: keep WSync's own files (backups, backlog,
+		// sync base, docs) out of the team's git before any is written
+		if self.core.project().scope().is_rojo() {
+			crate::core::helpers::rojo::prepare_workspace(&workspace_dir);
+		}
+
 		let state = AppState {
 			core: self.core.clone(),
 			identity: Arc::new(Identity {
@@ -257,6 +264,7 @@ impl Server {
 			// What both sides last agreed on, so a connect after a restart can
 			// tell which side moved (the three-way connect)
 			sync_base: Arc::new(sync_base::SyncBase::load(&project_state_dir)),
+			snapshot_cache: Arc::default(),
 			// A daemon that died applying a connect leaves a marker behind;
 			// finding one starts this boot in safe mode
 			crash_guard: Arc::new(crash_guard::CrashGuard::load(
@@ -436,7 +444,11 @@ impl Server {
 		};
 
 		tokio::select! {
-			result = axum::serve(listener, app).with_graceful_shutdown(graceful) => result?,
+			// Connect info carries each connection's peer address: the WS
+			// handler records the plugin's, so the CLI can find the Studio
+			// process on the other end of it (capture-file attribution)
+			result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.with_graceful_shutdown(graceful) => result?,
 			_ = force_exit => debug!("Forced server loop exit after shutdown drain timeout"),
 		}
 

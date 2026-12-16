@@ -20,10 +20,28 @@ pub enum VfsEvent {
 	Write(PathBuf),
 }
 
+/// A directory walk can reuse a file type supplied by the OS. Backends
+/// without such a hint, and symlinks, keep the normal path-based checks.
+pub type ListedEntry = (PathBuf, Option<std::fs::FileType>);
+
+pub(crate) fn disk_entries(path: &Path) -> Result<Vec<ListedEntry>> {
+	std::fs::read_dir(path)?
+		.map(|entry| {
+			let entry = entry?;
+			let kind = entry.file_type().ok().filter(|kind| !kind.is_symlink());
+			Ok((entry.path(), kind))
+		})
+		.collect()
+}
+
 pub trait VfsBackend: Send {
 	fn read(&self, path: &Path) -> Result<Vec<u8>>;
 	fn read_to_string(&self, path: &Path) -> Result<String>;
 	fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>>;
+
+	fn list_entries(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+		Ok(self.read_dir(path)?.into_iter().map(|path| (path, None)).collect())
+	}
 
 	fn write(&mut self, path: &Path, contents: &[u8]) -> Result<()>;
 	fn create_dir(&mut self, path: &Path) -> Result<()>;
@@ -53,6 +71,11 @@ pub trait VfsBackend: Send {
 	/// backends without a debouncing watcher)
 	fn last_flush(&self) -> Option<Instant> {
 		None
+	}
+
+	/// No watcher on virtual or one-shot filesystems.
+	fn delivered_through(&self, cutoff: Instant) -> bool {
+		Instant::now() >= cutoff
 	}
 
 	/// Watcher events dropped as echoes of the processor's own writes
@@ -101,6 +124,10 @@ impl Vfs {
 
 	pub fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>> {
 		lock!(self.inner).read_dir(path)
+	}
+
+	pub(crate) fn list_entries(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+		lock!(self.inner).list_entries(path)
 	}
 
 	pub fn write(&self, path: &Path, contents: &[u8]) -> Result<()> {
@@ -161,6 +188,13 @@ impl Vfs {
 		lock!(self.inner).last_flush()
 	}
 
+	/// Check held events *after* the debouncer. A completed handler may
+	/// have moved a batch into the write window just before this check.
+	pub fn delivered_through(&self, cutoff: Instant) -> bool {
+		let backend = lock!(self.inner);
+		backend.delivered_through(cutoff) && backend.held_events() == 0
+	}
+
 	/// Watcher events handed to the processor but not yet processed
 	pub fn pending_events(&self) -> usize {
 		self.receiver().len()
@@ -204,7 +238,7 @@ mod tests {
 		fs::rename(&stage, &root).unwrap();
 
 		if !cfg!(target_os = "macos") {
-			assert_eq!(vfs.renew_watches(), [root.clone()]);
+			assert_eq!(vfs.renew_watches(), std::slice::from_ref(&root));
 		}
 
 		assert!(vfs.renew_watches().is_empty(), "renewed once");

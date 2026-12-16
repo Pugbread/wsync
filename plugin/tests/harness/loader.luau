@@ -23,10 +23,23 @@ local WSync = {
 	Config = ref("Config"),
 	SyncScope = ref("SyncScope"),
 	Util = ref("Util"),
-	Lib = { Dom = ref("Dom") },
+	Lib = {
+		Dom = { __module = "Dom", SourceWrites = ref("SourceWrites") },
+		Base64 = ref("Base64"),
+		Sha256 = ref("Sha256"),
+	},
+	Remote = {
+		__module = "Remote",
+		Paths = ref("Paths"),
+		BufferHash = ref("BufferHash"),
+		SourceHash = ref("SourceHash"),
+		SourceCache = ref("SourceCache"),
+		Error = ref("RemoteError"),
+	},
 	Helpers = { equals = ref("equals"), generateRef = ref("generateRef") },
-	Packages = { Signal = ref("Signal") },
-	Transport = { Hex = ref("Hex") },
+	Place = ref("SocketPlace"),
+	Packages = { Signal = ref("Signal"), Promise = ref("Promise") },
+	Transport = { Hex = ref("Hex"), Inbox = ref("Inbox"), Error = ref("TransportError"), Http = ref("Http") },
 }
 
 local core = {
@@ -54,18 +67,46 @@ local processor = scriptFor(core)
 processor.Read = ref("Read")
 processor.Write = ref("Write")
 
+-- Reflection tests use the real descriptor wrappers with a tiny database.
+Fakes.DomDatabase = { Classes = {} }
+local realDom = {
+	database = ref("DomDatabase"),
+	Error = ref("DomError"),
+	PropertyDescriptor = ref("DomDescriptor"),
+	customProperties = ref("DomCustom"),
+	EncodedValue = ref("DomEncoded"),
+}
+
+local divergence = scriptFor({ Processor = processor, Meta = core.Meta })
+divergence.Protocol = ref("DivergenceProtocol")
+
 local SCRIPTS = {
+	Divergence = divergence,
+	RealDom = realDom,
+	DomDescriptor = scriptFor(realDom),
+	WebSocket = scriptFor(WSync.Transport),
+	Bulk = scriptFor({ Parent = WSync.Remote }),
+	SyncOps = scriptFor({ Parent = WSync.Remote, Bulk = ref("Bulk") }),
+	Paths = scriptFor(WSync.Remote),
 	Read = scriptFor(processor),
 	Write = scriptFor(processor),
 	Processor = processor,
 	Snapshot = scriptFor(core),
 }
 
+Fakes.Promise = {}
 local STUBS = {
+	Remote = { onTransportDisconnect = function() end },
+	SocketPlace = { Name = "Scratch" },
+	Http = {},
+	Promise = Fakes.Promise,
 	Types = {},
 	Log = Fakes.Log,
 	Config = Fakes.Config,
 	Dom = Fakes.Dom,
+	DomDatabase = Fakes.DomDatabase,
+	DomCustom = {},
+	DomEncoded = Fakes.Dom.EncodedValue,
 	Signal = Fakes.Signal,
 }
 

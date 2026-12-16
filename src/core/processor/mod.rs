@@ -100,11 +100,14 @@ impl Processor {
 				let vfs_receiver = vfs.receiver();
 				let client_receiver = receiver;
 				let renew = crossbeam_channel::tick(WATCH_RENEWAL);
+				let mut batch = read::ReadBatch::default();
 
 				loop {
 					select! {
 						recv(vfs_receiver) -> event => {
-							handler.on_vfs_event(event?);
+							let event = event?;
+							batch.begin_event(vfs_receiver.len());
+							handler.on_vfs_event(event, &mut batch);
 						}
 						recv(client_receiver) -> request => {
 							vfs.pause();
@@ -112,8 +115,13 @@ impl Processor {
 							vfs.resume();
 						}
 						recv(renew) -> _ => {
+							// Synthetic events from re-armed watches are not part of
+							// the watcher's queued prefix, so each reads with a
+							// fresh batch instead of reusing the burst's cache
 							for path in vfs.renew_watches() {
-								handler.on_vfs_event(VfsEvent::Create(path));
+								let mut renewed = read::ReadBatch::default();
+								renewed.begin_event(0);
+								handler.on_vfs_event(VfsEvent::Create(path), &mut renewed);
 							}
 						}
 						recv(fence_receiver) -> fence => {
@@ -127,7 +135,8 @@ impl Processor {
 							for _ in 0..vfs_receiver.len() {
 								let Ok(event) = vfs_receiver.try_recv() else { break };
 
-								handler.on_vfs_event(event);
+								batch.begin_event(vfs_receiver.len());
+								handler.on_vfs_event(event, &mut batch);
 								drained += 1;
 							}
 
@@ -179,7 +188,7 @@ struct Handler {
 
 impl Handler {
 	#[profiling::function]
-	fn on_vfs_event(&self, event: VfsEvent) {
+	fn on_vfs_event(&self, event: VfsEvent, batch: &mut read::ReadBatch) {
 		profiling::start_frame!();
 
 		trace!("Received VFS event: {event:?}");
@@ -214,6 +223,17 @@ impl Handler {
 
 				loop {
 					if let Some(ids) = tree.get_ids(current_path) {
+						if path != current_path
+							&& read::unrelated_file(
+								&tree,
+								&self.vfs,
+								path,
+								current_path,
+								ids,
+								matches!(event, VfsEvent::Delete(_)),
+							) {
+							return;
+						}
 						break ids.to_owned();
 					}
 
@@ -230,23 +250,22 @@ impl Handler {
 			// Lock order matches the rest of the daemon: tree before project
 			let workspace_dir = lock!(self.project).workspace_dir.clone();
 
-			let mut changes = Changes::new();
 			let mut pre_states: HashMap<Ref, Captured> = HashMap::new();
+			let addition = match event {
+				VfsEvent::Create(_) | VfsEvent::Write(_) => batch.add_script(path, &ids, &mut tree, &self.vfs),
+				_ => None,
+			};
 
-			for id in ids {
-				// The read path mutates the tree while diffing, so the
-				// conflict engine's pre-change states are captured first —
-				// the walk covers exactly the re-snapshotted subtree
-				if engine_on {
-					for captured in conflict::capture_subtree(&tree, id, &workspace_dir) {
-						pre_states.insert(captured.info.id, captured);
+			let changes = addition.unwrap_or_else(|| {
+				let mut changes = Changes::new();
+				for id in ids {
+					let capture = engine_on.then_some((workspace_dir.as_path(), &mut pre_states));
+					if let Some(processed) = batch.read(id, &mut tree, &self.vfs, capture) {
+						changes.extend(processed);
 					}
 				}
-
-				if let Some(processed) = read::process_changes(id, &mut tree, &self.vfs) {
-					changes.extend(processed);
-				}
-			}
+				changes
+			});
 
 			if engine_on {
 				self.gate_fs_changes(changes, &tree, &pre_states)
@@ -317,6 +336,33 @@ impl Handler {
 		let bypass = client_id == conflict::RESOLUTION_CLIENT_ID;
 
 		trace!("Received client event: {total:?} changes");
+
+		// Rojo scope is one-way, as Rojo is: disk → Studio only. A Studio edit
+		// is never written to disk (a teammate's sync into a shared place
+		// must never land in this working tree); the next connect puts disk's
+		// version back in Studio. Daemon-internal writes still apply
+		if !bypass && lock!(self.project).scope().is_rojo() {
+			static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+			if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+				warn!("Rojo scope is one-way (disk → Studio): Studio edits are not written to disk");
+			}
+
+			debug!("Ignored {total} Studio change(s): Rojo scope is one-way");
+
+			if let Some(reply) = reply {
+				reply
+					.send(WriteResult {
+						applied: 0,
+						skipped: total,
+						conflicts: 0,
+						errors: Vec::new(),
+					})
+					.ok();
+			}
+
+			return;
+		}
 
 		// With the conflict engine on, per-op decisions replace the coarse
 		// count-threshold prompt (Design §6.3 supersedes §6.4 for pushes);

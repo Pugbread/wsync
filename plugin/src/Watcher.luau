@@ -5,12 +5,15 @@ local WSync = script:FindFirstAncestor("WSync")
 
 local Signal = require(WSync.Packages.Signal)
 
+local SyncScope = require(WSync.SyncScope)
 local Types = require(WSync.Types)
 local Log = require(WSync.Log)
 
 type Watcher = typeof(setmetatable(
 	{} :: {
 		isActive: boolean,
+		codeOnly: boolean,
+		isTracked: ((Instance) -> boolean)?,
 		connections: { [Instance]: { RBXScriptConnection } },
 		tagConnections: { [string | CollectionService]: { RBXScriptConnection } },
 		signal: Signal.Signal,
@@ -20,7 +23,7 @@ type Watcher = typeof(setmetatable(
 
 type WatcherImpl = {
 	__index: WatcherImpl,
-	new: () -> Watcher,
+	new: (isTracked: ((Instance) -> boolean)?) -> Watcher,
 	start: (self: Watcher, rootInstances: { Instance }) -> (),
 	stop: (self: Watcher) -> (),
 	listen: (self: Watcher) -> Types.WatcherEvent,
@@ -37,9 +40,11 @@ type WatcherImpl = {
 local Watcher: WatcherImpl = {} :: WatcherImpl
 Watcher.__index = Watcher
 
-function Watcher.new()
+function Watcher.new(isTracked)
 	return setmetatable({
 		isActive = false,
+		codeOnly = false,
+		isTracked = isTracked,
 		connections = {},
 		tagConnections = {},
 		signal = Signal.new(),
@@ -50,6 +55,7 @@ function Watcher:start(rootInstances)
 	Log.trace("Starting watcher..")
 
 	self.isActive = true
+	self.codeOnly = SyncScope.isCode() and self.isTracked ~= nil
 
 	for _, instance in rootInstances do
 		self:__connectEvents(instance)
@@ -113,6 +119,14 @@ function Watcher:listen()
 	return self.signal:Wait()
 end
 
+-- Code scope only pushes children through tracked parents. An untracked
+-- non-code branch therefore cannot emit a change. Keep explicit project
+-- mappings regardless of class, and always connect the supplied roots.
+local function watchChild(self: Watcher, child: Instance): boolean
+	local tracked = self.isTracked
+	return SyncScope.isCodeClass(child.ClassName) or tracked == nil or tracked(child)
+end
+
 function Watcher:__connectEvents(instance)
 	if instance == workspace.CurrentCamera then
 		return
@@ -163,7 +177,9 @@ function Watcher:__connectEvents(instance)
 	self.connections[instance] = connections
 
 	for _, child in instance:GetChildren() do
-		self:__connectEvents(child)
+		if not self.codeOnly or watchChild(self, child) then
+			self:__connectEvents(child)
+		end
 	end
 end
 
@@ -216,6 +232,10 @@ function Watcher:__unwatchTag(tag)
 end
 
 function Watcher:__onAdded(instance)
+	if self.codeOnly and not watchChild(self, instance) then
+		return
+	end
+
 	self:__connectEvents(instance)
 
 	self.signal:Fire({
@@ -225,6 +245,11 @@ function Watcher:__onAdded(instance)
 end
 
 function Watcher:__onChanged(instance, property)
+	-- CollectionService tag signals are global, including skipped branches.
+	if self.codeOnly and not self.connections[instance] then
+		return
+	end
+
 	self.signal:Fire({
 		kind = "Change",
 		instance = instance,
@@ -233,6 +258,10 @@ function Watcher:__onChanged(instance, property)
 end
 
 function Watcher:__onRemoved(instance)
+	if self.codeOnly and not self.connections[instance] and not watchChild(self, instance) then
+		return
+	end
+
 	-- The subtree leaves with it: a detached (not destroyed) instance keeps
 	-- its connections alive, and a descendant edited while detached would
 	-- otherwise report a change on an instance the tree no longer tracks.

@@ -36,10 +36,10 @@
 //! connect from a different place ignores it rather than reading every
 //! difference as a deletion.
 
+pub use crate::core::tree::source_hash;
 use log::{debug, info, warn};
 use rbx_dom_weak::types::{Ref, Variant};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
 	collections::{BTreeMap, BTreeSet, HashSet},
 	fs,
@@ -70,6 +70,14 @@ pub struct Key {
 }
 
 impl Key {
+	pub(super) fn in_tree(tree: &Tree, id: Ref) -> Option<Self> {
+		let instance = tree.get_instance(id)?;
+		Some(Self {
+			class: instance.class.to_string(),
+			source: tree.script_hash(id),
+		})
+	}
+
 	/// The key of a daemon-side instance (its properties as read from disk)
 	pub fn of(class: &str, properties: &Properties) -> Self {
 		let source = util::is_script(class).then(|| {
@@ -111,18 +119,6 @@ impl Key {
 	}
 }
 
-/// SHA-256 hex of a script source with CRLF folded to LF — the same
-/// normalization the conflict engine and the plugin apply
-pub fn source_hash(source: &str) -> String {
-	let digest = if source.contains('\r') {
-		Sha256::digest(source.replace("\r\n", "\n").as_bytes())
-	} else {
-		Sha256::digest(source.as_bytes())
-	};
-
-	format!("{digest:x}")
-}
-
 /// The Studio place a base was recorded against
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,44 +142,46 @@ pub struct Snapshot {
 /// state is not agreed right now (parked conflicts)
 pub fn snapshot_tree(tree: &Tree, hold: &HashSet<Ref>) -> Snapshot {
 	let mut snapshot = Snapshot::default();
-	let mut seen: HashSet<String> = HashSet::new();
 
-	fn walk(tree: &Tree, id: Ref, prefix: &str, hold: &HashSet<Ref>, seen: &mut HashSet<String>, out: &mut Snapshot) {
+	fn walk(tree: &Tree, id: Ref, path: &mut String, hold: &HashSet<Ref>, out: &mut Snapshot) {
 		let Some(instance) = tree.get_instance(id) else {
 			return;
 		};
-
+		let prefix = path.len();
 		for child in instance.children() {
 			let Some(child_instance) = tree.get_instance(*child) else {
 				continue;
 			};
+			if prefix > 0 {
+				path.push('/');
+			}
+			path.push_str(&child_instance.name);
 
-			let path = if prefix.is_empty() {
-				child_instance.name.clone()
-			} else {
-				format!("{prefix}/{}", child_instance.name)
-			};
-
-			if !seen.insert(path.clone()) {
-				out.entries.remove(&path);
-				out.ambiguous.insert(path.clone());
-			} else if hold.contains(child) {
-				out.held.insert(path.clone());
-			} else {
-				out.entries
-					.insert(path.clone(), Key::of(&child_instance.class, &child_instance.properties));
+			// The output maps already tell us which paths we have seen.
+			// A second instance disqualifies the path even if one is held.
+			if !out.ambiguous.contains(path.as_str()) {
+				if out.held.remove(path.as_str()) || out.entries.contains_key(path.as_str()) {
+					out.entries.remove(path.as_str());
+					out.ambiguous.insert(path.clone());
+				} else if hold.contains(child) {
+					out.held.insert(path.clone());
+				} else {
+					out.entries.insert(
+						path.clone(),
+						Key {
+							class: child_instance.class.to_string(),
+							source: tree.script_hash(*child),
+						},
+					);
+				}
 			}
 
-			walk(tree, *child, &path, hold, seen, out);
+			walk(tree, *child, path, hold, out);
+			path.truncate(prefix);
 		}
 	}
 
-	walk(tree, tree.root_ref(), "", hold, &mut seen, &mut snapshot);
-
-	// A held path that later turned out ambiguous is ambiguous
-	for path in &snapshot.ambiguous {
-		snapshot.held.remove(path);
-	}
+	walk(tree, tree.root_ref(), &mut String::new(), hold, &mut snapshot);
 
 	snapshot
 }
@@ -704,6 +702,47 @@ fn merge(previous: Option<&Stored>, snapshot: Snapshot, place: Option<Place>) ->
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn cached_digests_follow_mutations_reused_refs_and_ambiguous_held_paths() {
+		use crate::core::snapshot::Snapshot as Node;
+		use rbx_dom_weak::ustr;
+
+		let mut tree = Tree::new(Node::new().with_name("game"));
+		let root = tree.root_ref();
+		let module = |source: &str| {
+			let mut node = Node::new().with_name("Module").with_class("ModuleScript");
+			node.properties.insert(ustr("Source"), Variant::String(source.into()));
+			node
+		};
+		let id = tree.insert_instance(module("a\r\nb"), root);
+		let generation = tree.generation();
+		let base = snapshot_tree(&tree, &HashSet::new());
+		assert_eq!(base.entries["Module"].source, Some(source_hash("a\nb")));
+		assert_eq!(tree.cached_script_hash(id), base.entries["Module"].source);
+		assert_eq!(tree.generation(), generation);
+
+		tree.get_instance_mut(id)
+			.unwrap()
+			.properties
+			.insert(ustr("Source"), Variant::String("a\nc".into()));
+		assert_eq!(tree.cached_script_hash(id), None);
+		assert_eq!(
+			snapshot_tree(&tree, &HashSet::new()).entries["Module"].source,
+			Some(source_hash("a\nc"))
+		);
+
+		tree.remove_instance(id);
+		assert_eq!(tree.cached_script_hash(id), None);
+		tree.insert_instance_with_ref(module("reused").with_id(id), root);
+		assert_eq!(Key::in_tree(&tree, id).unwrap().source, Some(source_hash("reused")));
+		let duplicate = tree.insert_instance(module("duplicate"), root);
+		for held in [HashSet::from([id]), HashSet::from([duplicate]), HashSet::new()] {
+			let snapshot = snapshot_tree(&tree, &held);
+			assert!(snapshot.ambiguous.contains("Module"));
+			assert!(snapshot.held.is_empty() && snapshot.entries.is_empty());
+		}
+	}
 
 	fn key(class: &str, source: Option<&str>) -> Key {
 		Key {

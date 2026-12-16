@@ -24,6 +24,7 @@ use axum::{
 };
 use base64::Engine;
 use chrono::{NaiveDateTime, Utc};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use log::{debug, info, warn};
 use path_clean::PathClean;
 use rbx_dom_weak::{
@@ -31,9 +32,9 @@ use rbx_dom_weak::{
 	ustr,
 };
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+	cmp::Reverse,
+	collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
 	sync::Mutex,
@@ -98,6 +99,21 @@ impl std::fmt::Display for PluginCallError {
 	}
 }
 
+/// A failed batch drops its other in-flight reads. Remove their reply
+/// slots immediately even when the peer never answers those requests.
+struct PendingRequest<'a> {
+	state: &'a AppState,
+	id: Option<u32>,
+}
+
+impl Drop for PendingRequest<'_> {
+	fn drop(&mut self) {
+		if let Some(id) = self.id {
+			self.state.ws.abort_request(id);
+		}
+	}
+}
+
 /// Sends one request to the connected WS plugin and awaits its response
 pub async fn plugin_request(
 	state: &AppState,
@@ -109,6 +125,10 @@ pub async fn plugin_request(
 
 	let request_id = state.ws.next_request_id();
 	let receiver = state.ws.register_request(request_id);
+	let mut pending = PendingRequest {
+		state,
+		id: Some(request_id),
+	};
 
 	let frame = ServerFrame::Request {
 		request_id,
@@ -118,8 +138,6 @@ pub async fn plugin_request(
 	};
 
 	if frames.try_send(frame.to_text()).is_err() {
-		state.ws.abort_request(request_id);
-
 		return Err(PluginCallError::transport(
 			"Plugin outbound queue is overloaded or the plugin disconnected",
 		));
@@ -127,6 +145,8 @@ pub async fn plugin_request(
 
 	match tokio::time::timeout(Duration::from_millis(timeout_ms), receiver).await {
 		Ok(Ok(response)) => {
+			// resolve_request took this slot before delivering the response.
+			pending.id = None;
 			if response.ok {
 				Ok(response.value.unwrap_or(Value::Null))
 			} else {
@@ -144,14 +164,10 @@ pub async fn plugin_request(
 		Ok(Err(_)) => Err(PluginCallError::transport(
 			"Studio plugin disconnected before answering",
 		)),
-		Err(_) => {
-			state.ws.abort_request(request_id);
-
-			Err(PluginCallError {
-				code: codes::TIMEOUT.to_owned(),
-				message: format!("No plugin response to {op} within {timeout_ms} ms"),
-			})
-		}
+		Err(_) => Err(PluginCallError {
+			code: codes::TIMEOUT.to_owned(),
+			message: format!("No plugin response to {op} within {timeout_ms} ms"),
+		}),
 	}
 }
 
@@ -326,6 +342,84 @@ fn parse_read_subtree(value: &Value) -> Result<(PulledNode, HashMap<String, Sour
 	Ok((node, sources))
 }
 
+// Base64 and envelope overhead still fit comfortably inside 512 KiB.
+// Each part is one complete source, so batches never share a cursor.
+const SOURCE_BATCH_MAX_PARTS: usize = 64;
+const SOURCE_BATCH_MAX_BYTES: u64 = 256 * 1024;
+
+fn append_part(value: &Value, reference: &str, claim: &SourceClaim, assembled: &mut Vec<u8>) -> Result<bool, String> {
+	let data = value
+		.get("data")
+		.and_then(Value::as_str)
+		.ok_or_else(|| format!("source_read for {reference}: missing data"))?;
+
+	let eof = value.get("eof").and_then(Value::as_bool).unwrap_or(false);
+
+	let total = value
+		.get("totalBytes")
+		.and_then(Value::as_u64)
+		.ok_or_else(|| format!("source_read for {reference}: missing totalBytes"))?;
+
+	if total != claim.bytes {
+		return Err(format!(
+			"source_read for {reference}: totalBytes {total} contradicts the read_subtree claim of {} bytes",
+			claim.bytes
+		));
+	}
+
+	if data.len() as u64 > SOURCE_READ_CHUNK_BYTES.div_ceil(3) * 4 {
+		return Err(format!(
+			"source_read for {reference}: encoded part exceeds the chunk bound"
+		));
+	}
+
+	let before = assembled.len();
+	base64::engine::general_purpose::STANDARD
+		.decode_vec(data, assembled)
+		.map_err(|err| format!("source_read for {reference}: invalid base64: {err}"))?;
+
+	let added = assembled.len() - before;
+	if added as u64 > SOURCE_READ_CHUNK_BYTES {
+		return Err(format!(
+			"source_read for {reference}: part of {added} bytes exceeds the {SOURCE_READ_CHUNK_BYTES}-byte chunk bound"
+		));
+	}
+
+	if added == 0 && !eof {
+		return Err(format!("source_read for {reference} made no progress"));
+	}
+
+	if assembled.len() as u64 > claim.bytes {
+		return Err(format!(
+			"source_read for {reference} returned more bytes than the claimed {}",
+			claim.bytes
+		));
+	}
+
+	Ok(eof)
+}
+
+fn verify_source(reference: &str, claim: &SourceClaim, assembled: Vec<u8>) -> Result<Vec<u8>, String> {
+	if assembled.len() as u64 != claim.bytes {
+		return Err(format!(
+			"source_read for {reference} ended at {} bytes, expected {}",
+			assembled.len(),
+			claim.bytes
+		));
+	}
+
+	let digest = util::sha256_hex(&assembled);
+
+	if digest != claim.sha256 {
+		return Err(format!(
+			"SHA-256 mismatch for {reference}: assembled {digest}, claimed {}",
+			claim.sha256
+		));
+	}
+
+	Ok(assembled)
+}
+
 /// Pulls one script source through chunked `source_read` calls and verifies
 /// the assembled bytes against the claimed length and SHA-256 (mismatch =
 /// abort, per the pinned contract)
@@ -346,76 +440,182 @@ async fn pull_source(state: &AppState, reference: &str, claim: &SourceClaim) -> 
 		.await
 		.map_err(|err| format!("source_read for {reference} failed: {err}"))?;
 
-		let data = value
-			.get("data")
-			.and_then(Value::as_str)
-			.ok_or_else(|| format!("source_read for {reference}: missing data"))?;
-
-		let eof = value.get("eof").and_then(Value::as_bool).unwrap_or(false);
-
-		let total = value
-			.get("totalBytes")
-			.and_then(Value::as_u64)
-			.ok_or_else(|| format!("source_read for {reference}: missing totalBytes"))?;
-
-		if total != claim.bytes {
-			return Err(format!(
-				"source_read for {reference}: totalBytes {total} contradicts the read_subtree claim of {} bytes",
-				claim.bytes
-			));
-		}
-
-		let part = base64::engine::general_purpose::STANDARD
-			.decode(data)
-			.map_err(|err| format!("source_read for {reference}: invalid base64: {err}"))?;
-
-		if part.len() as u64 > SOURCE_READ_CHUNK_BYTES {
-			return Err(format!(
-				"source_read for {reference}: part of {} bytes exceeds the {SOURCE_READ_CHUNK_BYTES}-byte chunk bound",
-				part.len()
-			));
-		}
-
-		if part.is_empty() && !eof {
-			return Err(format!("source_read for {reference} made no progress"));
-		}
-
-		assembled.extend_from_slice(&part);
-
-		if assembled.len() as u64 > claim.bytes {
-			return Err(format!(
-				"source_read for {reference} returned more bytes than the claimed {}",
-				claim.bytes
-			));
-		}
-
-		if eof {
-			break;
+		if append_part(&value, reference, claim, &mut assembled)? {
+			return verify_source(reference, claim, assembled);
 		}
 	}
-
-	if assembled.len() as u64 != claim.bytes {
-		return Err(format!(
-			"source_read for {reference} ended at {} bytes, expected {}",
-			assembled.len(),
-			claim.bytes
-		));
-	}
-
-	let digest = format!("{:x}", Sha256::digest(&assembled));
-
-	if digest != claim.sha256 {
-		return Err(format!(
-			"SHA-256 mismatch for {reference}: assembled {digest}, claimed {}",
-			claim.sha256
-		));
-	}
-
-	Ok(assembled)
 }
 
-/// Pulls the sources of the `wanted` scripts (by ref) under one served root
-pub async fn pull_sources(
+type SourceGroup<'a> = Vec<(&'a String, &'a SourceClaim)>;
+
+// At most 768 KiB of raw source responses in flight. Large scripts keep
+// their sequential offset cursor and older peers still receive one at a time.
+const SOURCE_GROUPS_IN_FLIGHT: usize = 3;
+
+/// Distribute the largest scripts across the minimum possible number of
+/// groups first. Open another group only if even the lightest remaining one
+/// cannot fit a part. Neither the count nor byte limit may be exceeded.
+fn source_groups(mut small: SourceGroup<'_>) -> Vec<SourceGroup<'_>> {
+	let bytes: u64 = small.iter().map(|(_, claim)| claim.bytes.max(1)).sum();
+	let target = small
+		.len()
+		.div_ceil(SOURCE_BATCH_MAX_PARTS)
+		.max(bytes.div_ceil(SOURCE_BATCH_MAX_BYTES) as usize);
+	if target == 0 {
+		return Vec::new();
+	}
+	if target == 1 {
+		return vec![small];
+	}
+	small.sort_unstable_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| a.0.cmp(b.0)));
+	let mut groups = vec![Vec::new(); target];
+	let mut space: BinaryHeap<_> = (0..target).map(|i| Reverse((0u64, 0usize, i))).collect();
+
+	for (reference, claim) in small {
+		let cost = claim.bytes.max(1);
+		let (used, index) = match space.peek() {
+			Some(&Reverse((used, _, index))) if used + cost <= SOURCE_BATCH_MAX_BYTES => {
+				space.pop();
+				(used, index)
+			}
+			_ => {
+				groups.push(Vec::new());
+				(0, groups.len() - 1)
+			}
+		};
+		let group = &mut groups[index];
+		group.push((reference, claim));
+		if group.len() < SOURCE_BATCH_MAX_PARTS && used + cost < SOURCE_BATCH_MAX_BYTES {
+			space.push(Reverse((used + cost, group.len(), index)));
+		}
+	}
+	groups
+}
+
+async fn pull_group(state: &AppState, entries: SourceGroup<'_>) -> Result<Vec<(String, Vec<u8>)>, String> {
+	if let [(reference, claim)] = entries.as_slice() {
+		return Ok(vec![(
+			(*reference).clone(),
+			pull_source(state, reference, claim).await?,
+		)]);
+	}
+
+	let requests: Vec<_> = entries
+		.iter()
+		.map(|(reference, claim)| json!({ "ref": reference, "maxLen": claim.bytes.max(1) }))
+		.collect();
+	let value = plugin_request(state, "source_read", json!({ "entries": requests }), BULK_OP_TIMEOUT_MS)
+		.await
+		.map_err(|err| format!("batched source_read failed: {err}"))?;
+	let parts = value
+		.get("parts")
+		.and_then(Value::as_array)
+		.ok_or("batched source_read: missing parts")?;
+	if parts.len() != entries.len() {
+		return Err(format!(
+			"batched source_read: got {} parts for {} scripts",
+			parts.len(),
+			entries.len()
+		));
+	}
+
+	let mut verified = Vec::with_capacity(entries.len());
+	for ((reference, claim), part) in entries.into_iter().zip(parts) {
+		if part.get("ref").and_then(Value::as_str) != Some(reference) {
+			return Err(format!("batched source_read: missing or out-of-order ref {reference}"));
+		}
+		let mut bytes = Vec::with_capacity(claim.bytes as usize);
+		if !append_part(part, reference, claim, &mut bytes)? {
+			return Err(format!("batched source_read for {reference}: incomplete source"));
+		}
+		verified.push((reference.clone(), verify_source(reference, claim, bytes)?));
+	}
+	Ok(verified)
+}
+
+/// A single differing script can send the whole root through this path.
+/// Reuse a source only if the *current manifest* proves byte identity. No
+/// newline normalization, mtimes or previous sync baselines participate.
+/// Keep the lock local and release it before waiting for any plugin calls.
+fn matching_sources(state: &AppState, claims: &HashMap<String, SourceClaim>) -> HashMap<String, Vec<u8>> {
+	let mut matches = HashMap::with_capacity(claims.len());
+	let tree = state.core.tree();
+	let source_key = ustr("Source");
+	for (reference, claim) in claims {
+		let Ok(id) = util::parse_ref(reference) else {
+			continue;
+		};
+		let Some(instance) = tree.get_instance(id) else {
+			continue;
+		};
+		let Some(Variant::String(source)) = instance.properties.get(&source_key) else {
+			continue;
+		};
+		if source.len() as u64 != claim.bytes {
+			continue;
+		}
+		// Only use a comparison hash for a byte-exact manifest if the
+		// comparison cannot have normalized any line endings.
+		let digest = if source.contains('\r') {
+			util::sha256_hex(source.as_bytes())
+		} else if let Some(hash) = tree.script_hash(id) {
+			hash
+		} else {
+			continue;
+		};
+		if digest == claim.sha256 {
+			matches.insert(reference.clone(), source.as_bytes().to_vec());
+		}
+	}
+	matches
+}
+
+async fn pull_sources(
+	state: &AppState,
+	value: &Value,
+	claims: &HashMap<String, SourceClaim>,
+) -> Result<HashMap<String, Vec<u8>>, String> {
+	// An older plugin does not advertise the extension. Do not retry a
+	// malformed batch as individual reads: it may already have consumed
+	// the captures, and a faulty reply must fail the fenced operation.
+	let batch = value.get("sourceReadBatch").and_then(Value::as_u64) == Some(1);
+	let mut sources = if batch && !claims.is_empty() {
+		matching_sources(state, claims)
+	} else {
+		HashMap::with_capacity(claims.len())
+	};
+	let mut small = Vec::new();
+	for (reference, claim) in claims {
+		if batch && sources.contains_key(reference) {
+			continue;
+		}
+		if batch && claim.bytes <= SOURCE_READ_CHUNK_BYTES {
+			small.push((reference, claim));
+		} else {
+			sources.insert(reference.clone(), pull_source(state, reference, claim).await?);
+		}
+	}
+
+	// Each group owns distinct refs and completes independently. Reply IDs
+	// select the request, then ref, length, EOF and SHA are verified within it.
+	let mut inflight = FuturesUnordered::new();
+	for group in source_groups(small) {
+		inflight.push(pull_group(state, group));
+		if inflight.len() == SOURCE_GROUPS_IN_FLIGHT {
+			if let Some(result) = inflight.next().await {
+				sources.extend(result?);
+			}
+		}
+	}
+	while let Some(result) = inflight.next().await {
+		sources.extend(result?);
+	}
+	Ok(sources)
+}
+
+/// Pulls the sources of the `wanted` scripts (by ref) under one served root,
+/// through the same batched, verified pipeline as a full pull
+pub async fn pull_root_sources(
 	state: &AppState,
 	root_name: &str,
 	wanted: &HashSet<String>,
@@ -432,28 +632,28 @@ pub async fn pull_sources(
 	.map_err(|err| format!("read_subtree for {root_name} failed: {err}"))?;
 
 	let (_, claims) = parse_read_subtree(&value)?;
-	let mut sources = HashMap::new();
+	let mut selected = HashMap::new();
 
-	for (reference, claim) in claims.iter().filter(|(reference, _)| wanted.contains(*reference)) {
+	for (reference, claim) in claims.into_iter().filter(|(reference, _)| wanted.contains(reference)) {
 		if claim.bytes > BULK_SCRIPT_MAX_BYTES {
 			return Err(format!(
 				"script {reference} is over the {BULK_SCRIPT_MAX_BYTES}-byte bound"
 			));
 		}
 
-		sources.insert(reference.clone(), pull_source(state, reference, claim).await?);
+		selected.insert(reference, claim);
 	}
 
-	Ok(sources)
+	pull_sources(state, &value, &selected).await
 }
 
 /// Converts a pulled node into a core snapshot, attaching verified script
 /// sources. The `ArgonEmpty` wire marker is stripped exactly as on every
 /// other decode path
-fn to_snapshot(node: &PulledNode, sources: &HashMap<String, Vec<u8>>) -> Result<Snapshot, String> {
+fn to_snapshot(node: PulledNode, sources: &mut HashMap<String, Vec<u8>>) -> Result<Snapshot, String> {
 	let id = util::parse_ref(&node.id).map_err(|err| err.to_string())?;
 
-	let mut properties = node.properties.clone();
+	let mut properties = node.properties;
 	properties.remove("ArgonEmpty");
 	properties.remove("Source");
 
@@ -462,17 +662,18 @@ fn to_snapshot(node: &PulledNode, sources: &HashMap<String, Vec<u8>>) -> Result<
 
 	if util::is_script(&node.class) {
 		let bytes = sources
-			.get(&node.id)
+			.remove(&node.id)
 			.ok_or_else(|| format!("script {} ({}) has no source entry", node.name, node.id))?;
 
-		let source = String::from_utf8_lossy(bytes).into_owned();
+		let source =
+			String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
 
 		properties.insert(ustr("Source"), Variant::String(source));
 	}
 
-	let mut children = Vec::new();
+	let mut children = Vec::with_capacity(node.children.len());
 
-	for child in &node.children {
+	for child in node.children {
 		children.push(to_snapshot(child, sources)?);
 	}
 
@@ -482,6 +683,54 @@ fn to_snapshot(node: &PulledNode, sources: &HashMap<String, Vec<u8>>) -> Result<
 		.with_class(&node.class)
 		.with_properties(properties)
 		.with_children(children))
+}
+
+/// Pulls Studio's copy of one instance (with everything under it) and writes
+/// it into `stage_root` through the write middleware under `context` — the
+/// files a Studio → disk write would produce there. Returns the entries
+/// written directly into `stage_root` (the instance's file or folder, and an
+/// adjacent `.meta.json` when it needs one); empty when nothing under the
+/// instance has a file form in `context`'s scope.
+///
+/// Rojo scope keeps these in the backlog before its connect lets disk replace
+/// what Studio holds, so a Studio edit Rojo would discard stays recoverable
+pub async fn stage_studio_copy(
+	state: &AppState,
+	reference: &str,
+	context: &Context,
+	stage_root: &Path,
+) -> Result<Vec<PathBuf>, String> {
+	let value = plugin_request(state, "read_subtree", json!({ "ref": reference }), BULK_OP_TIMEOUT_MS)
+		.await
+		.map_err(|err| format!("read_subtree for {reference} failed: {err}"))?;
+
+	let (pulled, claims) = parse_read_subtree(&value)?;
+	for (script, claim) in &claims {
+		if claim.bytes > BULK_SCRIPT_MAX_BYTES {
+			return Err(format!("{script} is larger than one transfer carries"));
+		}
+	}
+	let sources = pull_sources(state, &value, &claims).await?;
+
+	// The pulled instance is staged as the one child of a scratch folder
+	let wrapper = PulledNode {
+		id: util::format_ref(Ref::new()),
+		name: String::new(),
+		class: String::from("Folder"),
+		properties: Map::new(),
+		children: vec![pulled],
+	};
+
+	materialize_stage(stage_root, "Studio", "Folder", wrapper, sources, context)?;
+
+	let mut written: Vec<PathBuf> = fs::read_dir(stage_root)
+		.map_err(|err| format!("failed to read {}: {err}", stage_root.display()))?
+		.filter_map(|entry| entry.ok().map(|entry| entry.path()))
+		.collect();
+
+	written.sort();
+
+	Ok(written)
 }
 
 // Keep Studio: staging, fencing, swapping
@@ -735,7 +984,7 @@ fn fingerprint_dir(dir: &Path) -> Result<BTreeMap<PathBuf, [u8; 32]>, String> {
 				let bytes = fs::read(&path)?;
 				let relative = path.strip_prefix(base).unwrap_or(&path).to_owned();
 
-				fingerprint.insert(relative, Sha256::digest(&bytes).into());
+				fingerprint.insert(relative, util::sha256(&bytes));
 			}
 		}
 
@@ -754,8 +1003,8 @@ fn materialize_stage(
 	stage_root: &Path,
 	root_name: &str,
 	root_class: &str,
-	pulled: &PulledNode,
-	sources: &HashMap<String, Vec<u8>>,
+	pulled: PulledNode,
+	mut sources: HashMap<String, Vec<u8>>,
 	context: &Context,
 ) -> Result<Tree, String> {
 	let stage_vfs = Vfs::new(false);
@@ -774,11 +1023,12 @@ fn materialize_stage(
 	let mut scratch = Tree::new(root_snapshot);
 	let scratch_root = scratch.root_ref();
 
-	for child in &pulled.children {
-		let snapshot = to_snapshot(child, sources)?;
+	for child in pulled.children {
+		let name = child.name.clone();
+		let snapshot = to_snapshot(child, &mut sources)?;
 
-		write::apply_addition(snapshot.as_new(scratch_root), &mut scratch, &stage_vfs)
-			.map_err(|err| format!("failed to stage {}: {err:#}", child.name))?;
+		write::apply_addition(snapshot.into_added(scratch_root), &mut scratch, &stage_vfs)
+			.map_err(|err| format!("failed to stage {name}: {err:#}"))?;
 	}
 
 	Ok(scratch)
@@ -910,11 +1160,7 @@ async fn apply_root(
 	}
 
 	// Pull sources (chunked, hash-verified)
-	let mut sources = HashMap::new();
-
-	for (reference, claim) in &claims {
-		sources.insert(reference.clone(), pull_source(state, reference, claim).await?);
-	}
+	let sources = pull_sources(state, &value, &claims).await?;
 
 	// Stage the complete same-volume copy
 	let stage_root = transfer_dir.join(STAGE_DIR).join(root_name);
@@ -922,14 +1168,7 @@ async fn apply_root(
 	fs::create_dir_all(transfer_dir.join(STAGE_DIR))
 		.map_err(|err| format!("failed to create the staging directory: {err}"))?;
 
-	let scratch = materialize_stage(
-		&stage_root,
-		root_name,
-		&target.class,
-		&pulled,
-		&sources,
-		&target.context,
-	)?;
+	let scratch = materialize_stage(&stage_root, root_name, &target.class, pulled, sources, &target.context)?;
 
 	// Fence, swap and refresh — synchronous, VFS paused throughout
 	let backup_path = transfer_dir.join(root_name);

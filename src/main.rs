@@ -15,6 +15,13 @@ const PROFILER_ADDRESS: &str = "localhost:8888";
 fn main() -> ExitCode {
 	crash_handler::hook();
 
+	// `rwsync` is WSync serving a team's Rojo repository (Rojo scope). The
+	// flag is an environment variable so every daemon this process starts
+	// inherits it
+	if invoked_as_rwsync() {
+		env::set_var(wsync::project::ROJO_COMPAT_ENV, "1");
+	}
+
 	// Clap handles help, version and usage errors before configuration or
 	// installation has any opportunity to touch disk or the network.
 	let cli = Cli::new();
@@ -79,4 +86,15 @@ fn main() -> ExitCode {
 	};
 
 	exit_code
+}
+
+/// Whether this binary was started as `rwsync` (a copy or link of WSync
+/// under that name)
+fn invoked_as_rwsync() -> bool {
+	env::args_os()
+		.next()
+		.as_deref()
+		.map(std::path::Path::new)
+		.and_then(|path| path.file_stem())
+		.is_some_and(|stem| stem == "rwsync")
 }

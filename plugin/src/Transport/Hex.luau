@@ -11,34 +11,52 @@ local Hex = {}
 -- The all-zeros ref is the "root" sentinel (Design §4.1)
 Hex.ZERO = string.rep("0", 32)
 
-local BYTE_TO_HEX: { [number]: string } = {}
+-- Packed in the same byte order as buffer.writeu16. Read each hex
+-- character once on decode, validating it as we go.
+local BYTE_TO_HEX: { [number]: number } = {}
+local NIBBLE: { [number]: number } = {}
 for byte = 0, 255 do
-	BYTE_TO_HEX[byte] = string.format("%02x", byte)
+	local first, second = string.byte(string.format("%02x", byte), 1, 2)
+	BYTE_TO_HEX[byte] = first + second * 256
+end
+for digit = 0, 15 do
+	NIBBLE[string.byte(string.format("%x", digit))] = digit
+	NIBBLE[string.byte(string.format("%X", digit))] = digit
 end
 
---- Encode a 16-byte buffer Ref as a 32-char lowercase hex string
-function Hex.encode(ref: buffer): string
-	local out = table.create(16)
-
-	for i = 0, 15 do
-		out[i + 1] = BYTE_TO_HEX[buffer.readu8(ref, i)]
+local function encodeBytes(bytes: buffer, count: number): string
+	local out = buffer.create(count * 2)
+	for i = 0, count - 1 do
+		buffer.writeu16(out, 2 * i, BYTE_TO_HEX[buffer.readu8(bytes, i)])
 	end
+	return buffer.tostring(out)
+end
 
-	return table.concat(out)
+--- Encode a 16-byte buffer Ref as a 32-char lowercase hex string.
+function Hex.encode(ref: buffer): string
+	return encodeBytes(ref, 16)
+end
+
+--- Encode a complete binary digest using the same byte lookup.
+function Hex.bytes(bytes: buffer): string
+	return encodeBytes(bytes, buffer.len(bytes))
 end
 
 --- Decode a 32-char hex string into a 16-byte buffer Ref, or nil when malformed
 function Hex.decode(hex: any): buffer?
-	if type(hex) ~= "string" or #hex ~= 32 or not hex:match("^[0-9a-fA-F]+$") then
+	if type(hex) ~= "string" or #hex ~= 32 then
 		return nil
 	end
 
 	local buf = buffer.create(16)
-
 	for i = 0, 15 do
-		buffer.writeu8(buf, i, tonumber(hex:sub(i * 2 + 1, i * 2 + 2), 16) :: number)
+		local a, b = string.byte(hex, 2 * i + 1, 2 * i + 2)
+		local high, low = NIBBLE[a], NIBBLE[b]
+		if not high or not low then
+			return nil
+		end
+		buffer.writeu8(buf, i, high * 16 + low)
 	end
-
 	return buf
 end
 

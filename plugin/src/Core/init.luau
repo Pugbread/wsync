@@ -71,7 +71,9 @@ function Core.new(host: string?, port: string?)
 	-- requires an async `/hello` probe (Transport.detect)
 	self.transport = nil :: Transport.Transport?
 	self.processor = nil
-	self.watcher = Watcher.new()
+	self.watcher = Watcher.new(function(instance: Instance)
+		return self.tree:isTracked(instance)
+	end)
 	self.executor = Executor.new()
 	-- Divergence coordinator (Design §7 as amended) — created in `run` when a
 	-- wsync/1 daemon reports a non-empty connect-time diff
@@ -174,7 +176,8 @@ function Core:run(): Promise.Promise
 
 		Log.trace("Getting initial snapshot..")
 
-		local snapshot = transport:getSnapshot():expect()
+		-- Without a diff, hydration only needs the identity tree.
+		local snapshot = transport:getSnapshot(nil, initialSyncPriority == "None"):expect()
 
 		Log.trace("Initializing processor..")
 
@@ -662,7 +665,7 @@ end
 --- sync frame creates them.
 function Core:__rehydrate()
 	return Promise.new(function(resolve, reject)
-		local ok, snapshot = self.transport:getSnapshot():await()
+		local ok, snapshot = self.transport:getSnapshot(nil, true):await()
 
 		if not ok then
 			Log.warn("Connect: could not re-read the daemon tree after the connect apply:", snapshot)
@@ -1000,10 +1003,15 @@ end
 --- read processor (ReadProcessor.onEvent) so the mapping is exercised by the
 --- syncback scenarios outside Studio (scripts/check-plugin-syncback.mjs).
 function Core:__collectEvent(changes: Types.Changes, event: Types.WatcherEvent)
+	-- Event → changes lives on the read processor (ReadProcessor.onEvent) so
+	-- the mapping is exercised by the syncback scenarios outside Studio
+	-- (scripts/check-plugin-syncback.mjs). One event is one unit of failure:
+	-- an event that cannot be read is logged and skipped rather than ending
+	-- the loop, and with it the session. Duplicates are resolved per flush
 	local ok, read = pcall(self.processor.read.onEvent, self.processor.read, event)
 
 	if ok then
-		changes:join(read, true)
+		changes:join(read)
 	else
 		Log.warn(`Failed to read a Studio {event.kind} event for syncback; it was not pushed:`, read)
 	end
@@ -1078,6 +1086,7 @@ function Core:__startSyncbackLoop()
 				end
 
 				local changes = aggregateChanges
+				changes:coalesce()
 				aggregateChanges = Changes.new()
 
 				self.transport:write(changes):catch(function(err)
