@@ -66,7 +66,19 @@ local processor = scriptFor(core)
 processor.Read = ref("Read")
 processor.Write = ref("Write")
 
+-- Reflection tests use the real descriptor wrappers with a tiny database.
+Fakes.DomDatabase = { Classes = {} }
+local realDom = {
+	database = ref("DomDatabase"),
+	Error = ref("DomError"),
+	PropertyDescriptor = ref("DomDescriptor"),
+	customProperties = ref("DomCustom"),
+	EncodedValue = ref("DomEncoded"),
+}
+
 local SCRIPTS = {
+	RealDom = realDom,
+	DomDescriptor = scriptFor(realDom),
 	WebSocket = scriptFor(WSync.Transport),
 	Bulk = scriptFor({ Parent = WSync.Remote }),
 	SyncOps = scriptFor({ Parent = WSync.Remote, Bulk = ref("Bulk") }),
@@ -87,6 +99,9 @@ local STUBS = {
 	Log = Fakes.Log,
 	Config = Fakes.Config,
 	Dom = Fakes.Dom,
+	DomDatabase = Fakes.DomDatabase,
+	DomCustom = {},
+	DomEncoded = Fakes.Dom.EncodedValue,
 	Signal = Fakes.Signal,
 }
 
