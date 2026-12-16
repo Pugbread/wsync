@@ -242,7 +242,7 @@ Rationale:
 |---|---|---|
 | `/hello` | GET | Identity for discovery: `{name, version, protocol: 1, project, canonicalProject, gameId, placeIds, bootId, pid, port, managedBy, projectInit}` |
 | `/ws` | GET upgrade | The realtime channel |
-| `/snapshot` | GET | Full or subtree snapshot export (`?ref=<hex>`; also backs `wsync snapshot`) |
+| `/snapshot` | GET | Full or subtree export for `wsync snapshot` and initial sync. Use `ref=<hex>` to select a subtree. Optional `pairing=true` omits properties when only matching existing instances by name and class. Clients accept full trees from older daemons. |
 | `/choice/source` | GET | Per-row divergence sources for staging diffs (`?choiceId=&id=`; each side ≤256 KiB with truncated flags) |
 | `/compare` | POST | Chunked divergence-set upload from the plugin (§8.4) |
 | `/choice` | GET·POST | Pending divergence decision status / submit `studio·disk·cancel` |
@@ -375,7 +375,7 @@ Ro-Sync's transfer mechanics, reimplemented on the Argon engine:
 
 **A. Keep Studio (Studio → disk) — server-driven pull with fenced apply, per synced root** (the `structure → diskFence → sources → diskRevalidate` semantics kept; transport is the op surface rather than a plugin-driven HTTP push): the daemon pulls divergent subtree state from the plugin via `read_subtree` (structure with sources elided) and `source_read` (chunked ≤64 KiB parts, offset+SHA-256 verified), then stages and swaps locally:
 - Structure records and source bytes arrive bounded (≤512 records/512 KiB; source parts ≤64 KiB, offset+SHA-256 checked, ≤64 parts/request; ≤32 MiB per script, ≤64 MiB per root, ≤128 MiB per transfer).
-- A plugin can advertise `sourceReadBatch: 1` beside `snapshot`. The daemon may then request up to 64 complete small sources in one `source_read` with `entries: [{ref, maxLen}]`, totaling at most 256 KiB before base64. The ordered `parts` each carry `ref`, `data`, `eof` and `totalBytes`. Every part must match the manifest. With this capability the daemon can also reuse a source from its tree when both the raw byte count and SHA-256 match the current manifest. Large scripts and older peers keep using individual offset reads.
+- A plugin can advertise `sourceReadBatch: 1` beside `snapshot`. The daemon may then request up to 64 complete small sources in one `source_read` with `entries: [{ref, maxLen}]`, totaling at most 256 KiB before base64. The ordered `parts` each carry `ref`, `data`, `eof` and `totalBytes`. Up to three independent groups may be in flight. Replies may arrive in any order across request IDs. Each group must preserve its own entry order, and every part must match the manifest. With this capability the daemon can also reuse a source from its tree when both the raw byte count and SHA-256 match the current manifest. Large scripts and older peers keep using individual offset reads.
 - The daemon stages a complete same-volume copy, verifies the fenced disk generation didn't move, then swaps `live → backup`, `stage → live` per root; a failed swap restores the backup. Earlier committed roots are **not** rolled back — the terminal receipt is replayable and lists per-root state (`committedServices`, `recoveryAction`) so recovery is deterministic; on `recoveryRequired` the plugin surfaces it and **stops reconnecting** rather than looping.
 - Backups land in `.wsync-backups/`; only *completed*-transfer backups are pruned (≤7 days / ≤32 transactions); partial/unproven backups are kept indefinitely.
 
