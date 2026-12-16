@@ -9,6 +9,7 @@
 local WSync = script:FindFirstAncestor("WSync")
 
 local Sha256 = require(WSync.Lib.Sha256)
+local Hex = require(WSync.Transport.Hex)
 
 local BufferHash = {}
 
@@ -32,13 +33,7 @@ function BufferHash.hex(bytes: buffer): string
 		end)
 
 		if ok and typeof(digest) == "buffer" and buffer.len(digest) == 32 then
-			local parts = table.create(32)
-
-			for index = 0, 31 do
-				parts[index + 1] = string.format("%02x", buffer.readu8(digest, index))
-			end
-
-			return table.concat(parts)
+			return Hex.bytes(digest)
 		end
 	end
 

@@ -24,13 +24,22 @@ for digit = 0, 15 do
 	NIBBLE[string.byte(string.format("%X", digit))] = digit
 end
 
---- Encode a 16-byte buffer Ref as a 32-char lowercase hex string
-function Hex.encode(ref: buffer): string
-	local out = buffer.create(32)
-	for i = 0, 15 do
-		buffer.writeu16(out, 2 * i, BYTE_TO_HEX[buffer.readu8(ref, i)])
+local function encodeBytes(bytes: buffer, count: number): string
+	local out = buffer.create(count * 2)
+	for i = 0, count - 1 do
+		buffer.writeu16(out, 2 * i, BYTE_TO_HEX[buffer.readu8(bytes, i)])
 	end
 	return buffer.tostring(out)
+end
+
+--- Encode a 16-byte buffer Ref as a 32-char lowercase hex string.
+function Hex.encode(ref: buffer): string
+	return encodeBytes(ref, 16)
+end
+
+--- Encode a complete binary digest using the same byte lookup.
+function Hex.bytes(bytes: buffer): string
+	return encodeBytes(bytes, buffer.len(bytes))
 end
 
 --- Decode a 32-char hex string into a 16-byte buffer Ref, or nil when malformed
