@@ -15,7 +15,14 @@ export WSYNC_NO_DAEMON_BANNER=1
 cargo build --locked --release --bin wsync
 WSYNC_BUILD_BIN="$PWD/target/release/wsync" node plugin/scripts/build.mjs --skip-wally
 cargo build --locked --release --features plugin
-node scripts/check-release-identity.mjs --bin target/release/wsync --allow-dirty
+# The unqualified commands index is compact. Verify the full registry.
+node scripts/check-docs-drift.mjs
+target/release/wsync commands --full | cmp - docs/client-commands.generated.json
+digest=$(node -p 'require("./plugin/WSync.build.json").sha256')
+echo "$digest  plugin/WSync.rbxm" | shasum -a 256 -c -
+commit=$(git rev-parse --short=12 HEAD)
+[[ "$(node -p 'require("./plugin/WSync.build.json").buildCommit')" == "$commit" ]]
+LC_ALL=C grep -aFq "$commit" target/release/wsync
 mkdir -p "$desktop/binaries" target/local
 cp target/release/wsync "$desktop/binaries/wsync-$host"
 cargo build --locked --release --manifest-path "$desktop/Cargo.toml" \
@@ -23,6 +30,10 @@ cargo build --locked --release --manifest-path "$desktop/Cargo.toml" \
 
 stage=$(mktemp -d "$PWD/target/local/stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
+# Install to an isolated directory so the CLI must use its embedded copy.
+engine="$PWD/target/release/wsync"
+(cd "$stage" && "$engine" plugin install "$stage/embedded.rbxm")
+cmp plugin/WSync.rbxm "$stage/embedded.rbxm"
 bundle="$stage/WSync.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$installed/Info.plist" "$bundle/Contents/"
