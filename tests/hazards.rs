@@ -136,6 +136,40 @@ fn the_scanner_reports_every_hazard_with_its_winner() {
 }
 
 #[test]
+fn startup_only_finds_staging_that_the_full_scan_would_report() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().canonicalize().unwrap();
+	let project_path = project(
+		&root,
+		&[
+			("src/Folder/.Second.wsync-reshape/old.luau", "return 2"),
+			("src/Folder/init.luau", "return {}"),
+			("src/.First.wsync-reshape/nested/.Third.wsync-reshape/old.luau", ""),
+			("src/Skip/.Ignored.wsync-reshape/old.luau", ""),
+			("src/Unrelated.server.luau", ""),
+			("src/Unrelated.luau", ""),
+		],
+		json!({ "ignoreGlobs": ["src/Skip"] }),
+	);
+	let project = Project::load(&project_path).unwrap();
+	let expected: Vec<_> = hazards::scan(&project)
+		.hazards
+		.into_iter()
+		.filter(|hazard| hazard.kind == HazardKind::ReshapeLeftover)
+		.map(|hazard| hazard.paths[0].clone())
+		.collect();
+
+	assert_eq!(
+		expected,
+		[
+			root.join("src/.First.wsync-reshape"),
+			root.join("src/Folder/.Second.wsync-reshape")
+		]
+	);
+	assert_eq!(hazards::reshape_leftovers(&project), expected);
+}
+
+#[test]
 fn a_clean_project_scans_clean() {
 	let dir = tempfile::tempdir().unwrap();
 	let project_path = project(

@@ -70,7 +70,7 @@ use crate::{
 	core::meta::{Context, Meta},
 	ext::PathExt,
 	middleware::{
-		layout::{self, DiskFs, ShadowReason},
+		layout::{self, ChildKind, DiskFs, ShadowReason},
 		Middleware, MAX_SNAPSHOT_DEPTH,
 	},
 	project::{Project, ProjectNode},
@@ -227,16 +227,22 @@ pub fn scan(project: &Project) -> ScanReport {
 /// The staging directories interrupted flat ↔ folder reshapes left in the
 /// project's mapped directories
 pub fn reshape_leftovers(project: &Project) -> Vec<PathBuf> {
-	scan(project)
-		.hazards
-		.into_iter()
-		.filter(|hazard| hazard.kind == HazardKind::ReshapeLeftover)
-		.filter_map(|hazard| hazard.paths.into_iter().next())
-		.collect()
+	// Follow the same mappings, init winners and exclusions as diagnostics.
+	// Startup only needs staging paths, so skip duplicate and size checks.
+	let mut scanner = Scanner {
+		staging: Some(Vec::new()),
+		..Scanner::default()
+	};
+	scanner.scan_project(project, &Meta::from_project(project).context, 0);
+	let mut paths = scanner.staging.unwrap_or_default();
+	paths.sort();
+	paths
 }
 
 #[derive(Default)]
 struct Scanner {
+	/// Set when scanning only for interrupted reshapes at startup.
+	staging: Option<Vec<PathBuf>>,
 	report: ScanReport,
 	/// Canonical directories and project files already scanned: two
 	/// mappings of one directory are reported once
@@ -316,7 +322,9 @@ impl Scanner {
 				}
 			}
 
-			self.check_size(path, context);
+			if self.staging.is_none() {
+				self.check_size(path, context);
+			}
 		}
 	}
 
@@ -380,10 +388,14 @@ impl Scanner {
 
 		self.report.directories += 1;
 
-		self.check_layout(&layout);
+		if let Some(paths) = &mut self.staging {
+			paths.extend(layout.staging.iter().cloned());
+		} else {
+			self.check_layout(&layout);
 
-		for init in &layout.inits {
-			self.check_size(&init.path, context);
+			for init in &layout.inits {
+				self.check_size(&init.path, context);
+			}
 		}
 
 		// A folder defined by a project file projects that project's tree,
@@ -395,12 +407,14 @@ impl Scanner {
 			}
 		}
 
-		self.check_duplicates(dir, &layout, context);
+		if self.staging.is_none() {
+			self.check_duplicates(dir, &layout, context);
+		}
 
-		for child in &layout.children {
-			if child.is_dir() {
+		for (child, kind) in layout.children.iter().zip(&layout.child_kinds) {
+			if matches!(kind, ChildKind::Directory) || (matches!(kind, ChildKind::Unknown) && child.is_dir()) {
 				self.scan_dir(child, context, depth + 1);
-			} else {
+			} else if self.staging.is_none() {
 				self.check_size(child, context);
 			}
 		}
@@ -491,21 +505,23 @@ impl Scanner {
 
 	/// Children that project as same-named siblings
 	fn check_duplicates(&mut self, dir: &Path, layout: &layout::DirLayout, context: &Context) {
-		let mut names: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+		let mut names: BTreeMap<String, Vec<&Path>> = BTreeMap::new();
 
-		for child in &layout.children {
-			let name = if child.is_dir() {
-				Some(child.get_name().to_owned())
-			} else {
-				// Project files name themselves; data sidecars and unread
-				// files project nothing
-				layout::file_rule(child, context)
+		for (child, kind) in layout.children.iter().zip(&layout.child_kinds) {
+			// The layout has already projected regular files and directory
+			// entries. Follow symlinks and unknown entries as before.
+			let name = match kind {
+				ChildKind::Directory => Some(child.get_name().to_owned()),
+				ChildKind::File(Some(rule)) if rule.middleware != Middleware::Project => Some(rule.name.clone()),
+				ChildKind::File(_) => None,
+				ChildKind::Unknown if child.is_dir() => Some(child.get_name().to_owned()),
+				ChildKind::Unknown => layout::file_rule(child, context)
 					.filter(|(_, resolved)| resolved.middleware != Middleware::Project)
-					.map(|(_, resolved)| resolved.name)
+					.map(|(_, resolved)| resolved.name),
 			};
 
 			if let Some(name) = name {
-				names.entry(name).or_default().push(child.clone());
+				names.entry(name).or_default().push(child);
 			}
 		}
 
@@ -527,7 +543,7 @@ impl Scanner {
 
 			self.report.hazards.push(Hazard::new(
 				HazardKind::DuplicateSibling,
-				paths.clone(),
+				paths.iter().map(|path| path.to_path_buf()).collect(),
 				format!(
 					"{} all project as `{name}` in {}; Roblox keeps same-named siblings, but `Parent.{name}` resolves to either",
 					listed.join(", "),
@@ -544,6 +560,11 @@ impl Scanner {
 		let Ok(metadata) = fs::metadata(path) else {
 			return;
 		};
+
+		// Classification only matters when a file could exceed a limit.
+		if metadata.len() <= SOURCE_SIZE_LIMIT.min(BINARY_SIZE_LIMIT) {
+			return;
+		}
 
 		let middleware = layout::init_candidate(path, context)
 			.map(|init| init.middleware)
