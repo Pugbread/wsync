@@ -93,11 +93,14 @@ impl Processor {
 			.spawn(move || -> Result<()> {
 				let vfs_receiver = vfs.receiver();
 				let client_receiver = receiver;
+				let mut batch = read::ReadBatch::default();
 
 				loop {
 					select! {
 						recv(vfs_receiver) -> event => {
-							handler.on_vfs_event(event?);
+							let event = event?;
+							batch.begin_event(vfs_receiver.len());
+							handler.on_vfs_event(event, &mut batch);
 						}
 						recv(client_receiver) -> request => {
 							vfs.pause();
@@ -115,7 +118,8 @@ impl Processor {
 							for _ in 0..vfs_receiver.len() {
 								let Ok(event) = vfs_receiver.try_recv() else { break };
 
-								handler.on_vfs_event(event);
+								batch.begin_event(vfs_receiver.len());
+								handler.on_vfs_event(event, &mut batch);
 								drained += 1;
 							}
 
@@ -167,7 +171,7 @@ struct Handler {
 
 impl Handler {
 	#[profiling::function]
-	fn on_vfs_event(&self, event: VfsEvent) {
+	fn on_vfs_event(&self, event: VfsEvent, batch: &mut read::ReadBatch) {
 		profiling::start_frame!();
 
 		trace!("Received VFS event: {event:?}");
@@ -202,6 +206,12 @@ impl Handler {
 
 				loop {
 					if let Some(ids) = tree.get_ids(current_path) {
+						if path != current_path
+							&& !matches!(event, VfsEvent::Delete(_))
+							&& read::unrelated_file(&tree, &self.vfs, path, current_path, ids)
+						{
+							return;
+						}
 						break ids.to_owned();
 					}
 
@@ -222,16 +232,8 @@ impl Handler {
 			let mut pre_states: HashMap<Ref, Captured> = HashMap::new();
 
 			for id in ids {
-				// The read path mutates the tree while diffing, so the
-				// conflict engine's pre-change states are captured first —
-				// the walk covers exactly the re-snapshotted subtree
-				if engine_on {
-					for captured in conflict::capture_subtree(&tree, id, &workspace_dir) {
-						pre_states.insert(captured.info.id, captured);
-					}
-				}
-
-				if let Some(processed) = read::process_changes(id, &mut tree, &self.vfs) {
+				let capture = engine_on.then_some((workspace_dir.as_path(), &mut pre_states));
+				if let Some(processed) = batch.read(id, &mut tree, &self.vfs, capture) {
 					changes.extend(processed);
 				}
 			}

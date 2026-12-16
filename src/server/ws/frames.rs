@@ -1,7 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
 
 use crate::{
 	constants::{PROTOCOL_VERSION, SYNC_FRAME_MAX_BYTES, SYNC_FRAME_MAX_OPS},
@@ -516,90 +515,75 @@ fn sync_frame_text(changes: &Changes) -> String {
 	serde_json::to_string(&SyncFrameBorrowed { kind: "sync", changes }).expect("Failed to serialize sync frame")
 }
 
-/// Serializes a change set into one or more `sync` frames, batching by op
-/// count (≤`SYNC_FRAME_MAX_OPS`) and bisecting frames that exceed the soft
-/// byte limit while they still contain more than one operation. Relative op
-/// order (additions → updates → removals) is preserved across frames
+/// Encode each operation once. Bisection on the encoded lengths preserves
+/// the same frame boundaries without re-serializing large scripts on each
+/// side of every split. Keep only one op-count chunk in scratch storage.
 pub fn sync_frames(changes: Changes) -> Vec<String> {
-	let mut pending: VecDeque<Changes> = chunk_by_ops(changes, SYNC_FRAME_MAX_OPS).into();
-	let mut frames = Vec::new();
-
-	while let Some(chunk) = pending.pop_front() {
-		let text = sync_frame_text(&chunk);
-
-		if text.len() <= SYNC_FRAME_MAX_BYTES || chunk.total() <= 1 {
-			frames.push(text);
-		} else {
-			let (first, second) = split_half(chunk);
-
-			pending.push_front(second);
-			pending.push_front(first);
-		}
+	if changes.total() <= 1 {
+		return vec![sync_frame_text(&changes)];
 	}
 
+	let mut chunk = Vec::with_capacity(changes.total().min(SYNC_FRAME_MAX_OPS));
+	let mut frames = Vec::new();
+	macro_rules! encode {
+		($section:expr, $ops:expr) => {
+			for op in $ops {
+				let json = serde_json::to_string(&op).expect("Failed to serialize sync operation");
+				chunk.push(($section, json));
+				if chunk.len() == SYNC_FRAME_MAX_OPS {
+					emit_chunk(&chunk, &mut frames);
+					chunk.clear();
+				}
+			}
+		};
+	}
+	encode!(0, changes.additions);
+	encode!(1, changes.updates);
+	encode!(2, changes.removals);
+	if !chunk.is_empty() {
+		emit_chunk(&chunk, &mut frames);
+	}
 	frames
 }
 
-fn chunk_by_ops(changes: Changes, max_ops: usize) -> Vec<Changes> {
-	if changes.total() <= max_ops {
-		return vec![changes];
+fn emit_chunk(ops: &[(usize, String)], frames: &mut Vec<String>) {
+	const HEADERS: [&str; 3] = [
+		r#"{"type":"sync","additions":["#,
+		r#"],"updates":["#,
+		r#"],"removals":["#,
+	];
+	const END: &str = "]}";
+
+	// Each nonempty section needs one fewer comma than it has ops.
+	let mut bytes = HEADERS.iter().map(|header| header.len()).sum::<usize>() + END.len();
+	let mut previous = None;
+	for (section, json) in ops {
+		bytes += json.len() + usize::from(previous == Some(section));
+		previous = Some(section);
+	}
+	if bytes > SYNC_FRAME_MAX_BYTES && ops.len() > 1 {
+		let (first, second) = ops.split_at(ops.len() / 2);
+		emit_chunk(first, frames);
+		emit_chunk(second, frames);
+		return;
 	}
 
-	let mut chunks = Vec::new();
-	let mut current = Changes::new();
-	let mut count = 0;
-
-	macro_rules! push_ops {
-		($source:expr, $target:ident) => {
-			for op in $source {
-				if count == max_ops {
-					chunks.push(std::mem::replace(&mut current, Changes::new()));
-					count = 0;
-				}
-
-				current.$target.push(op);
-				count += 1;
+	let mut frame = String::with_capacity(bytes);
+	let mut pending = ops.iter().peekable();
+	for (index, header) in HEADERS.iter().enumerate() {
+		frame.push_str(header);
+		let mut comma = false;
+		while let Some((_, json)) = pending.next_if(|(section, _)| *section == index) {
+			if comma {
+				frame.push(',');
 			}
-		};
+			frame.push_str(json);
+			comma = true;
+		}
 	}
-
-	push_ops!(changes.additions, additions);
-	push_ops!(changes.updates, updates);
-	push_ops!(changes.removals, removals);
-
-	if !current.is_empty() {
-		chunks.push(current);
-	}
-
-	chunks
-}
-
-fn split_half(changes: Changes) -> (Changes, Changes) {
-	let mid = (changes.total() / 2).max(1);
-
-	let mut first = Changes::new();
-	let mut second = Changes::new();
-	let mut index = 0;
-
-	macro_rules! split_ops {
-		($source:expr, $target:ident) => {
-			for op in $source {
-				if index < mid {
-					first.$target.push(op);
-				} else {
-					second.$target.push(op);
-				}
-
-				index += 1;
-			}
-		};
-	}
-
-	split_ops!(changes.additions, additions);
-	split_ops!(changes.updates, updates);
-	split_ops!(changes.removals, removals);
-
-	(first, second)
+	frame.push_str(END);
+	debug_assert_eq!(frame.len(), bytes);
+	frames.push(frame);
 }
 
 #[cfg(test)]
@@ -637,6 +621,34 @@ mod tests {
 
 		let last: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
 		assert_eq!(last["updates"].as_array().unwrap().len(), 5);
+	}
+
+	#[test]
+	fn mixed_frames_match_serde_and_bisect_on_escaped_bytes() {
+		use crate::core::snapshot::Snapshot;
+		let mut mixed = changes_with_updates(2);
+		mixed.add(Snapshot::new().with_id(Ref::new()).with_name("a\\b"), Ref::new());
+		mixed.remove(Ref::new());
+		mixed.remove(Ref::new());
+		mixed.updates[0].name = Some("snow 雪\n\"".into());
+		assert_eq!(sync_frames(mixed.clone()), vec![sync_frame_text(&mixed)]);
+
+		// Five operations split as 2 + 3, then 1 + 1. The oversized
+		// operation is indivisible even if it alone exceeds the byte cap.
+		mixed.updates[0].name = Some("\n".repeat(SYNC_FRAME_MAX_BYTES / 2));
+		let mut tail = mixed.clone();
+		let mut head = Changes::new();
+		head.additions = std::mem::take(&mut tail.additions);
+		let mut oversize = Changes::new();
+		oversize.update(tail.updates.remove(0));
+		assert_eq!(
+			sync_frames(mixed),
+			vec![
+				sync_frame_text(&head),
+				sync_frame_text(&oversize),
+				sync_frame_text(&tail)
+			]
+		);
 	}
 
 	#[test]

@@ -201,9 +201,8 @@ pub fn capture_instance(tree: &Tree, id: Ref, workspace_dir: &Path) -> Option<Ca
 	})
 }
 
-/// Captures `id` and every descendant — the pre-state walk the FS path runs
-/// before `read::process_changes` mutates the tree, sized by the changed
-/// subtree rather than the project
+/// Preserve old instance paths under a renamed ancestor before the diff
+/// changes its name. Ordinary updates only need `capture_instance`.
 pub fn capture_subtree(tree: &Tree, id: Ref, workspace_dir: &Path) -> Vec<Captured> {
 	let mut captured = Vec::new();
 
@@ -213,7 +212,7 @@ pub fn capture_subtree(tree: &Tree, id: Ref, workspace_dir: &Path) -> Vec<Captur
 		}
 
 		if let Some(instance) = tree.get_instance(id) {
-			for child in instance.children().to_owned() {
+			for &child in instance.children() {
 				walk(tree, child, workspace_dir, captured);
 			}
 		}

@@ -7,6 +7,7 @@
 //! the bundle recompiles this module.
 
 use serde_json::Value;
+use std::sync::OnceLock;
 
 /// The generated registry bundle, byte-for-byte as it sits in the repository
 pub const CLIENT_COMMANDS: &str = include_str!("../../docs/client-commands.generated.json");
@@ -16,6 +17,10 @@ pub const CLIENT_COMMANDS: &str = include_str!("../../docs/client-commands.gener
 /// a broken build, not a runtime condition — but the caller still gets an
 /// `Option` so a hypothetical bad embed fails with a message instead of a
 /// panic
-pub fn parsed() -> Option<Value> {
-	serde_json::from_str(CLIENT_COMMANDS).ok()
+pub fn parsed() -> Option<&'static Value> {
+	// Discovery and its identity block both consult the same immutable bytes.
+	static REGISTRY: OnceLock<Option<Value>> = OnceLock::new();
+	REGISTRY
+		.get_or_init(|| serde_json::from_str(CLIENT_COMMANDS).ok())
+		.as_ref()
 }

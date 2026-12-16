@@ -119,7 +119,7 @@ local function session(watch: boolean?)
 	local aggregate = Changes.new()
 
 	watcher.signal:Connect(function(event)
-		aggregate:join(processor.read:onEvent(event), true)
+		aggregate:join(processor.read:onEvent(event))
 	end)
 
 	if watch ~= false then
@@ -145,6 +145,7 @@ local function session(watch: boolean?)
 		--- Everything pushed since the last take, as one aggregate
 		take = function()
 			local changes = aggregate
+			changes:coalesce()
 			aggregate = Changes.new()
 			return changes
 		end,

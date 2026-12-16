@@ -428,6 +428,22 @@ impl Context {
 		}
 	}
 
+	/// A conservative watcher filter for the built-in filename rules.
+	/// Include data sidecars, which `resolve` deliberately omits. Custom
+	/// rules can locate data by template, so always re-read those projects.
+	pub(crate) fn may_project_file(&self, name: &str) -> bool {
+		if !self.rules.sync_rules.is_empty() {
+			return true;
+		}
+		let lower = name.to_ascii_lowercase();
+		self.sync_rules().iter().any(|rule| {
+			rule.pattern
+				.iter()
+				.chain(&rule.child_pattern)
+				.any(|pattern| pattern.matches(name) || (name != lower && pattern.matches(&lower)))
+		})
+	}
+
 	pub fn sync_rules(&self) -> &Vec<SyncRule> {
 		if !self.rules.sync_rules.is_empty() {
 			&self.rules.sync_rules

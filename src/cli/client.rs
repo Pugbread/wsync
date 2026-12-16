@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use std::{
 	io::{self, Write},
 	path::PathBuf,
+	sync::OnceLock,
 	time::Duration,
 };
 
@@ -184,18 +185,27 @@ impl Target {
 	}
 }
 
+/// Share one connection pool between the banner, identity probes and
+/// live commands. Only the transport is reusable. Every identity check
+/// still reads a fresh response and retains its short deadline.
+fn loopback_http() -> Result<reqwest::blocking::Client> {
+	static HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+	if let Some(http) = HTTP.get() {
+		return Ok(http.clone());
+	}
+	let http = reqwest::blocking::Client::builder()
+		.no_proxy()
+		.timeout(Duration::from_millis(REMOTE_TIMEOUT_MS + HTTP_SLACK_MS))
+		.redirect(reqwest::redirect::Policy::none())
+		.build()?;
+	Ok(HTTP.get_or_init(|| http).clone())
+}
+
 /// `GET /hello` on one loopback port, with the discovery probe's short timeout
 pub fn probe_port(port: u16) -> Result<Hello> {
-	let response = reqwest::blocking::Client::builder()
-		// Loopback traffic must never invoke platform proxy discovery (which
-		// can panic under macOS sandbox restrictions) or leave this host.
-		.no_proxy()
-		.timeout(PROBE_TIMEOUT)
-		// Unknown routes answer with a redirect to `/`; following it
-		// would turn "endpoint not implemented" into a bogus 200
-		.redirect(reqwest::redirect::Policy::none())
-		.build()?
+	let response = loopback_http()?
 		.get(format!("http://localhost:{port}/hello"))
+		.timeout(PROBE_TIMEOUT)
 		.send()?
 		.error_for_status()?;
 
@@ -432,11 +442,7 @@ impl Client {
 		}
 
 		let timeout_ms = REMOTE_TIMEOUT_MS;
-		let http = reqwest::blocking::Client::builder()
-			.no_proxy()
-			.timeout(Duration::from_millis(timeout_ms + HTTP_SLACK_MS))
-			.redirect(reqwest::redirect::Policy::none())
-			.build()?;
+		let http = loopback_http()?;
 
 		Ok(Self {
 			target,

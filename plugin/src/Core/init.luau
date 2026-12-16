@@ -984,6 +984,7 @@ function Core:__startSyncbackLoop()
 				end
 
 				local changes = aggregateChanges
+				changes:coalesce()
 				aggregateChanges = Changes.new()
 
 				self.transport:write(changes):catch(function(err)
@@ -1012,7 +1013,7 @@ function Core:__startSyncbackLoop()
 			local ok, changes = pcall(self.processor.read.onEvent, self.processor.read, event)
 
 			if ok then
-				aggregateChanges:join(changes, true)
+				aggregateChanges:join(changes)
 			else
 				Log.warn(`Failed to read a Studio {event.kind} event for syncback; it was not pushed:`, changes)
 			end

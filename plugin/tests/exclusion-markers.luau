@@ -90,7 +90,7 @@ local function session()
 	local aggregate = Changes.new()
 
 	watcher.signal:Connect(function(event)
-		aggregate:join(read:onEvent(event), true)
+		aggregate:join(read:onEvent(event))
 	end)
 
 	watcher:start({ replicated, server })
@@ -114,6 +114,7 @@ local function session()
 		--- Everything pushed since the last take, as one aggregate
 		take = function()
 			local changes = aggregate
+			changes:coalesce()
 			aggregate = Changes.new()
 			return changes
 		end,

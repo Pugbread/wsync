@@ -1,12 +1,9 @@
 use anyhow::{bail, Result};
 use colored::Colorize;
 use crossbeam_channel::{Receiver, Sender};
-use std::{
-	collections::HashMap,
-	sync::{
-		atomic::{AtomicU64, Ordering},
-		Arc, RwLock,
-	},
+use std::sync::{
+	atomic::{AtomicU64, Ordering},
+	Arc, RwLock,
 };
 
 use crate::{
@@ -18,7 +15,7 @@ use crate::{
 
 macro_rules! read {
 	($rwlock:expr) => {
-		$rwlock.write().unwrap()
+		$rwlock.read().unwrap()
 	};
 }
 
@@ -28,29 +25,34 @@ macro_rules! write {
 	};
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Listener {
 	pub id: u32,
 	pub name: String,
 	pub is_internal: bool,
-}
-
-#[derive(Debug)]
-struct Channel {
 	sender: Sender<Message>,
 	receiver: Receiver<Message>,
 	flow: Arc<Flow>,
 }
 
-impl Channel {
-	fn new() -> Self {
+impl Listener {
+	fn new(id: u32, name: String, is_internal: bool) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 
 		Self {
+			id,
+			name,
+			is_internal,
 			sender,
 			receiver,
 			flow: Arc::new(Flow::default()),
 		}
+	}
+
+	fn send(&self, message: Message) -> Result<()> {
+		self.flow.on_push(&message);
+		self.sender.send(message)?;
+		Ok(())
 	}
 }
 
@@ -136,7 +138,6 @@ impl FlowMark {
 
 #[derive(Debug)]
 pub struct Queue {
-	queues: RwLock<HashMap<u32, Channel>>,
 	listeners: RwLock<Vec<Listener>>,
 	unsynced_changes: RwLock<usize>,
 }
@@ -144,7 +145,6 @@ pub struct Queue {
 impl Queue {
 	pub fn new() -> Self {
 		Self {
-			queues: RwLock::new(HashMap::new()),
 			listeners: RwLock::new(Vec::new()),
 			unsynced_changes: RwLock::new(0),
 		}
@@ -154,61 +154,52 @@ impl Queue {
 	where
 		M: Into<Message>,
 	{
+		// Keep sends serialized so all listeners see the same order. The
+		// channel and its accounting now share one subscription lifetime.
+		let listeners = write!(self.listeners);
 		if let Some(id) = id {
-			if !self.is_subscribed(id) {
+			let Some(listener) = listeners.iter().find(|listener| listener.id == id) else {
 				bail!("Not subscribed")
-			}
+			};
+			return listener.send(message.into());
+		}
 
-			let queues = read!(self.queues);
-			let channel = queues.get(&id).unwrap();
+		if let Some((last, others)) = listeners.split_last() {
+			// Move the original into the last channel. A single plugin is
+			// the usual case and needs no copies of the scripts at all.
 			let message = message.into();
-
-			channel.flow.on_push(&message);
-			channel.sender.send(message)?;
-
-			return Ok(());
-		}
-
-		let message: Message = message.into();
-		let mut did_push = false;
-
-		for listener in read!(self.listeners).iter() {
-			let queues = read!(self.queues);
-			let channel = queues.get(&listener.id).unwrap();
-
-			channel.flow.on_push(&message);
-			channel.sender.send(message.clone())?;
-
-			did_push = true;
-		}
-
-		if !did_push {
-			let max_unsynced_changes = Config::new().max_unsynced_changes;
-			let mut unsynced_changes = write!(self.unsynced_changes);
-
-			*unsynced_changes += 1;
-
-			if max_unsynced_changes > 0 && *unsynced_changes >= max_unsynced_changes {
-				wsync_warn!(
-					"There are {} unsynced changes. Connect at least one client to this server or increase max_unsynced_changes setting to suppress this warning",
-					unsynced_changes.to_string().bold()
-				);
+			for listener in others {
+				listener.send(message.clone())?;
 			}
+			return last.send(message);
+		}
+		drop(listeners);
+
+		let max_unsynced_changes = Config::new().max_unsynced_changes;
+		let mut unsynced_changes = write!(self.unsynced_changes);
+
+		*unsynced_changes += 1;
+
+		if max_unsynced_changes > 0 && *unsynced_changes >= max_unsynced_changes {
+			wsync_warn!(
+				"There are {} unsynced changes. Connect at least one client to this server or increase max_unsynced_changes setting to suppress this warning",
+				unsynced_changes.to_string().bold()
+			);
 		}
 
 		Ok(())
 	}
 
-	pub fn get(&self, id: u32) -> Result<Option<Message>> {
-		if !self.is_subscribed(id) {
+	fn receiver(&self, id: u32) -> Result<(Receiver<Message>, Arc<Flow>)> {
+		let listeners = read!(self.listeners);
+		let Some(listener) = listeners.iter().find(|listener| listener.id == id) else {
 			bail!("Not subscribed")
-		}
+		};
+		Ok((listener.receiver.clone(), listener.flow.clone()))
+	}
 
-		let queues = read!(self.queues);
-		let channel = queues.get(&id).unwrap();
-		let (receiver, flow) = (channel.receiver.clone(), channel.flow.clone());
-
-		drop(queues);
+	pub fn get(&self, id: u32) -> Result<Option<Message>> {
+		let (receiver, flow) = self.receiver(id)?;
 
 		flow.on_wait();
 
@@ -222,15 +213,7 @@ impl Queue {
 	}
 
 	pub fn get_timeout(&self, id: u32) -> Result<Option<Message>> {
-		if !self.is_subscribed(id) {
-			bail!("Not subscribed")
-		}
-
-		let queues = read!(self.queues);
-		let channel = queues.get(&id).unwrap();
-		let (receiver, flow) = (channel.receiver.clone(), channel.flow.clone());
-
-		drop(queues);
+		let (receiver, flow) = self.receiver(id)?;
 
 		flow.on_wait();
 
@@ -245,13 +228,16 @@ impl Queue {
 
 	/// The delivery accounting of one listener (`None` once unsubscribed)
 	pub fn flow(&self, id: u32) -> Option<FlowMark> {
-		read!(self.queues).get(&id).map(|channel| channel.flow.mark())
+		read!(self.listeners)
+			.iter()
+			.find(|listener| listener.id == id)
+			.map(|channel| channel.flow.mark())
 	}
 
 	/// Records that a barrier proved everything up to `mark` applied on the
 	/// listener's side. Never moves backwards
 	pub fn confirm(&self, id: u32, mark: &FlowMark) {
-		if let Some(channel) = read!(self.queues).get(&id) {
+		if let Some(channel) = read!(self.listeners).iter().find(|listener| listener.id == id) {
 			channel
 				.flow
 				.confirmed_changes
@@ -260,84 +246,45 @@ impl Queue {
 	}
 
 	pub fn get_change(&self, id: u32) -> Result<Message> {
-		if !self.is_subscribed(id) {
-			bail!("Not subscribed")
-		}
+		let (receiver, _) = self.receiver(id)?;
 
-		let queues = read!(self.queues);
-		let receiver = queues.get(&id).unwrap().receiver.clone();
-
-		drop(queues);
-
-		Ok(loop {
-			if let Ok(message) = receiver.recv() {
-				if message.is_change() {
-					break message;
-				}
+		loop {
+			let message = receiver.recv()?;
+			if message.is_change() {
+				return Ok(message);
 			}
-		})
+		}
 	}
 
 	pub fn subscribe(&self, id: u32, name: &str) -> Result<()> {
-		if self.is_subscribed(id) {
+		let mut listeners = write!(self.listeners);
+		if listeners.iter().any(|listener| listener.id == id) {
 			bail!("Already subscribed")
 		}
-
-		let channel = Channel::new();
-
-		let listener = Listener {
-			id,
-			name: name.to_owned(),
-			is_internal: false,
-		};
-
-		write!(self.listeners).push(listener);
-		write!(self.queues).insert(id.to_owned(), channel);
-
+		listeners.push(Listener::new(id, name.to_owned(), false));
 		Ok(())
 	}
 
 	pub fn subscribe_internal(&self) -> Result<()> {
+		let mut listeners = write!(self.listeners);
 		let mut id = 0;
-
-		loop {
-			if !self.is_subscribed(id) {
-				break;
-			}
-
+		while listeners.iter().any(|listener| listener.id == id) {
 			id += 1;
 		}
-
-		let channel = Channel::new();
-
-		let listener = Listener {
-			id,
-			name: format!("Internal listener #{id}"),
-			is_internal: true,
-		};
-
-		write!(self.listeners).push(listener);
-		write!(self.queues).insert(id.to_owned(), channel);
-
+		listeners.push(Listener::new(id, format!("Internal listener #{id}"), true));
 		Ok(())
 	}
 
 	pub fn unsubscribe(&self, id: u32) -> Result<()> {
-		if !self.is_subscribed(id) {
+		let mut listeners = write!(self.listeners);
+		let Some(index) = listeners.iter().position(|listener| listener.id == id) else {
 			bail!("Not subscribed")
-		}
-
-		write!(self.listeners).retain(|listener| listener.id != id);
-		write!(self.queues).remove(&id);
-
+		};
+		listeners.remove(index);
 		Ok(())
 	}
 
 	pub fn disconnect(&self, message: &str, id: u32) -> Result<()> {
-		if !self.is_subscribed(id) {
-			bail!("Not subscribed")
-		}
-
 		self.push(
 			server::Disconnect {
 				message: message.to_owned(),
@@ -375,6 +322,30 @@ mod tests {
 		}
 
 		server::SyncChanges(changes)
+	}
+
+	#[test]
+	fn broadcast_moves_the_last_payload_and_preserves_each_delivery() {
+		let queue = Queue::new();
+		queue.subscribe_internal().unwrap();
+		queue.subscribe(7, "plugin").unwrap();
+		assert!(queue.subscribe(7, "duplicate").is_err());
+		let batch = sync(3);
+		let original = batch.0.removals.as_ptr();
+		queue.push(batch, None).unwrap();
+		assert_eq!(queue.flow(0).unwrap().pushed_changes, 3);
+		let Message::SyncChanges(first) = queue.get_change(0).unwrap() else {
+			panic!()
+		};
+		let Message::SyncChanges(second) = queue.get(7).unwrap().unwrap() else {
+			panic!()
+		};
+		assert_eq!(second.0.removals.as_ptr(), original);
+		assert_eq!(first.0.removals, second.0.removals);
+		queue.unsubscribe(0).unwrap();
+		assert!(queue.get(0).is_err());
+		queue.push(sync(2), None).unwrap();
+		assert_eq!(queue.flow(7).unwrap().pushed_changes, 5);
 	}
 
 	#[test]

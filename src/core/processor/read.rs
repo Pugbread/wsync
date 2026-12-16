@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+	collections::{HashMap, HashSet},
+	path::Path,
+};
 
 use log::{error, trace};
 use rbx_dom_weak::types::Ref;
@@ -6,7 +9,8 @@ use rbx_dom_weak::types::Ref;
 use crate::{
 	core::{
 		changes::Changes,
-		meta::{Context, SourceKind},
+		conflict::{self, Captured},
+		meta::{Context, SourceEntry, SourceKind},
 		snapshot::{Snapshot, UpdatedSnapshot},
 		tree::Tree,
 	},
@@ -16,7 +20,106 @@ use crate::{
 	vfs::Vfs,
 };
 
+/// Safe only while resolving an *untracked* child directly beneath a
+/// tracked directory. A newly created directory, a missing path, and a
+/// path under a new ancestor all need the normal recursive read.
+pub(super) fn unrelated_file(tree: &Tree, vfs: &Vfs, path: &Path, ancestor: &Path, ids: &[Ref]) -> bool {
+	if path.parent() != Some(ancestor) || crate::middleware::layout::is_staging(path) {
+		return false;
+	}
+	let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+		return false;
+	};
+	ids.iter().all(|&id| {
+		let Some(meta) = tree.get_meta(id) else { return false };
+		if matches!(meta.source.get(), SourceKind::Project(_, _, node, _) if !node.tree.is_empty()) {
+			return false;
+		}
+		meta.source
+			.relevant()
+			.iter()
+			.any(|source| matches!(source, SourceEntry::Folder(dir) if dir == ancestor))
+			&& !meta.context.may_project_file(name)
+	}) && vfs.is_file(path)
+}
+
+/// Events already queued before a read can refer to the same tracked
+/// ancestor (e.g. a burst of temporary files in one directory). Remember
+/// successful, unchanged reads only for that fixed prefix of the channel.
+/// A later arrival always starts a fresh window, even on an idle tree.
+#[derive(Default)]
+pub(super) struct ReadBatch {
+	remaining: usize,
+	generation: u64,
+	clean: HashSet<Ref>,
+}
+
+impl ReadBatch {
+	pub(super) fn begin_event(&mut self, queued: usize) {
+		if self.remaining == 0 {
+			self.clean.clear();
+			self.remaining = queued;
+		} else {
+			self.remaining -= 1;
+		}
+	}
+
+	pub(super) fn read(
+		&mut self,
+		id: Ref,
+		tree: &mut Tree,
+		vfs: &Vfs,
+		capture: Option<(&Path, &mut HashMap<Ref, Captured>)>,
+	) -> Option<Changes> {
+		if self.generation != tree.generation() {
+			self.clean.clear();
+			self.generation = tree.generation();
+		}
+		if self.clean.contains(&id) {
+			return None;
+		}
+
+		let changes = process_changes_inner(
+			id,
+			tree,
+			vfs,
+			&mut capture.map(|(workspace, states)| Before { workspace, states }),
+		)?;
+		if self.remaining > 0 && changes.is_empty() && self.generation == tree.generation() {
+			self.clean.insert(id);
+		}
+		Some(changes)
+	}
+}
+
+/// The conflict gate consumes pre-images for content updates and removal
+/// roots only. Capture those immediately before changing their meta or DOM.
+/// A rename also changes every descendant's instance path, so preserve the
+/// old subtree in that uncommon case, before descending into it.
+struct Before<'a> {
+	workspace: &'a Path,
+	states: &'a mut HashMap<Ref, Captured>,
+}
+
+impl Before<'_> {
+	fn record(&mut self, tree: &Tree, id: Ref, renamed: bool) {
+		if renamed {
+			for old in conflict::capture_subtree(tree, id, self.workspace) {
+				self.states.entry(old.info.id).or_insert(old);
+			}
+		} else if let std::collections::hash_map::Entry::Vacant(slot) = self.states.entry(id) {
+			if let Some(old) = conflict::capture_instance(tree, id, self.workspace) {
+				slot.insert(old);
+			}
+		}
+	}
+}
+
 pub fn process_changes(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Option<Changes> {
+	process_changes_inner(id, tree, vfs, &mut None)
+}
+
+fn process_changes_inner(id: Ref, tree: &mut Tree, vfs: &Vfs, before: &mut Option<Before<'_>>) -> Option<Changes> {
 	trace!("Processing changes for instance: {id:?}");
 
 	let mut changes = Changes::new();
@@ -56,7 +159,7 @@ pub fn process_changes(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Option<Changes> {
 					Ok(snapshot) => Some(snapshot),
 					Err(err) => {
 						error!("Failed to process changes: {err}, source: {source:?}");
-						return Some(changes);
+						return None;
 					}
 				}
 			}
@@ -79,9 +182,12 @@ pub fn process_changes(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Option<Changes> {
 
 	// Handle additions, modifications and child removals
 	if let Some(snapshot) = snapshot {
-		process_child_changes(id, snapshot, &mut changes, tree);
+		process_child_changes(id, snapshot, &mut changes, tree, before);
 	// Handle regular removals
 	} else {
+		if let Some(before) = before {
+			before.record(tree, id, false);
+		}
 		tree.remove_instance(id);
 		changes.remove(id);
 	}
@@ -89,16 +195,15 @@ pub fn process_changes(id: Ref, tree: &mut Tree, vfs: &Vfs) -> Option<Changes> {
 	Some(changes)
 }
 
-fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes, tree: &mut Tree) {
+fn process_child_changes(
+	id: Ref,
+	mut snapshot: Snapshot,
+	changes: &mut Changes,
+	tree: &mut Tree,
+	before: &mut Option<Before<'_>>,
+) {
 	// Process instance changes
 	let mut updated_snapshot = UpdatedSnapshot::new(id);
-
-	updated_snapshot.meta = if snapshot.meta != *tree.get_meta(id).expect("Instance meta not found") {
-		tree.update_meta(id, snapshot.meta.clone());
-		Some(snapshot.meta)
-	} else {
-		None
-	};
 
 	// A mutable borrow advances the generation used by the sync-base
 	// writer. Watcher echoes and unchanged rescans must stay read-only.
@@ -106,6 +211,19 @@ fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes,
 	let name_changed = snapshot.name != instance.name;
 	let class_changed = snapshot.class != instance.class;
 	let properties_changed = snapshot.properties != instance.properties;
+
+	if name_changed || class_changed || properties_changed {
+		if let Some(before) = before {
+			before.record(tree, id, name_changed);
+		}
+	}
+
+	updated_snapshot.meta = if snapshot.meta != *tree.get_meta(id).expect("Instance meta not found") {
+		tree.update_meta(id, snapshot.meta.clone());
+		Some(snapshot.meta)
+	} else {
+		None
+	};
 
 	if name_changed || class_changed || properties_changed {
 		let instance = tree.get_instance_mut(id).unwrap();
@@ -134,6 +252,9 @@ fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes,
 	}
 
 	for removed in pair_children(tree, id, &mut snapshot.children) {
+		if let Some(before) = before {
+			before.record(tree, removed, false);
+		}
 		tree.remove_instance(removed);
 		changes.remove(removed);
 	}
@@ -141,7 +262,7 @@ fn process_child_changes(id: Ref, mut snapshot: Snapshot, changes: &mut Changes,
 	// Process child changes and find new children
 	for child in snapshot.children {
 		if child.id.is_some() {
-			process_child_changes(child.id, child, changes, tree);
+			process_child_changes(child.id, child, changes, tree, before);
 		} else {
 			let mut child = child;
 
@@ -399,6 +520,113 @@ mod tests {
 				.filter(|child| self.tree.get_instance(**child).unwrap().name == name)
 				.count()
 		}
+	}
+
+	#[test]
+	fn only_unmapped_regular_files_directly_in_known_folders_can_skip_a_scan() {
+		let fixture = Fixture::new(&[("A.luau", "return 1")]);
+		let ids = fixture.tree.get_ids(&fixture.src).unwrap();
+		let skip = |path: &str| unrelated_file(&fixture.tree, &fixture.vfs, &fixture.path(path), &fixture.src, ids);
+		for name in [
+			"edit.tmp",
+			"B.luau",
+			"A.meta.json",
+			"A.data.json",
+			"init.meta.json",
+			"init.server.luau",
+			"B.LUAU",
+			"x.project.json",
+		] {
+			fs::write(fixture.path(name), "").unwrap();
+			assert_eq!(skip(name), name == "edit.tmp", "{name}");
+		}
+		fs::create_dir(fixture.path("folder.tmp")).unwrap();
+		fs::write(fixture.path("folder.tmp/nested.tmp"), "").unwrap();
+		assert!(!skip("folder.tmp"));
+		assert!(!skip("folder.tmp/nested.tmp"));
+		assert!(!skip("gone.tmp"));
+
+		let mut project = Project::load(&fixture.src.parent().unwrap().join("default.project.json")).unwrap();
+		project
+			.sync_rules
+			.push(crate::core::meta::SyncRule::new(crate::middleware::Middleware::ModuleScript).with_pattern("*.tmp"));
+		assert!(Meta::from_project(&project).context.may_project_file("edit.tmp"));
+	}
+
+	#[test]
+	fn a_clean_read_only_covers_events_already_waiting_for_the_same_tree() {
+		let mut fixture = Fixture::new(&[("A.luau", "return 1")]);
+		let service = fixture.service();
+		let mut batch = ReadBatch::default();
+		batch.begin_event(2);
+		assert!(batch
+			.read(service, &mut fixture.tree, &fixture.vfs, None)
+			.unwrap()
+			.is_empty());
+		batch.begin_event(2); // another event arrived after the first read
+		assert!(batch.read(service, &mut fixture.tree, &fixture.vfs, None).is_none());
+		batch.begin_event(1);
+		assert!(batch.read(service, &mut fixture.tree, &fixture.vfs, None).is_none());
+
+		fs::write(fixture.path("A.luau"), "return 2").unwrap();
+		batch.begin_event(2);
+		let changed = batch.read(service, &mut fixture.tree, &fixture.vfs, None).unwrap();
+		assert_eq!(changed.updates.len(), 1);
+		batch.begin_event(1);
+		assert!(batch
+			.read(service, &mut fixture.tree, &fixture.vfs, None)
+			.unwrap()
+			.is_empty());
+		// A concurrent Studio write or bulk apply invalidates the clean read.
+		let script = fixture.child("A");
+		fixture.tree.get_instance_mut(script).unwrap().properties.clear();
+		batch.begin_event(0);
+		let repaired = batch.read(service, &mut fixture.tree, &fixture.vfs, None).unwrap();
+		assert_eq!(repaired.updates[0].id, script);
+	}
+
+	#[test]
+	fn conflicts_capture_only_changed_content_and_removal_roots_before_mutation() {
+		let mut fixture = Fixture::new(&[
+			("A.luau", "return 1"),
+			("B.luau", "return 2"),
+			("Nested/C.luau", "return 3"),
+		]);
+		let service = fixture.service();
+		let a = fixture.child("A");
+		let folder = fixture.child("Nested");
+		let workspace = fixture.src.parent().unwrap();
+		let mut batch = ReadBatch::default();
+		let mut states = HashMap::new();
+		batch
+			.read(service, &mut fixture.tree, &fixture.vfs, Some((workspace, &mut states)))
+			.unwrap();
+		assert!(states.is_empty());
+		fs::write(fixture.path("A.luau"), "return 4").unwrap();
+		fs::remove_dir_all(fixture.path("Nested")).unwrap();
+		let changes = batch
+			.read(service, &mut fixture.tree, &fixture.vfs, Some((workspace, &mut states)))
+			.unwrap();
+		assert_eq!(changes.updates[0].id, a);
+		assert_eq!(changes.removals, vec![folder]);
+		assert_eq!(states.len(), 2);
+		assert_eq!(states[&a].content.source().as_deref(), Some("return 1"));
+		assert_eq!(states[&folder].info.instance_path, "ServerScriptService/Nested");
+		assert!(fixture.tree.get_instance(folder).is_none());
+	}
+
+	#[test]
+	fn a_failed_read_is_retried_even_within_a_batch() {
+		let mut fixture = Fixture::new(&[("A.luau", "return 1")]);
+		let script = fixture.child("A");
+		let mut batch = ReadBatch::default();
+		fs::write(fixture.path("A.luau"), [0xff]).unwrap();
+		batch.begin_event(1);
+		assert!(batch.read(script, &mut fixture.tree, &fixture.vfs, None).is_none());
+		fs::write(fixture.path("A.luau"), "return 2").unwrap();
+		batch.begin_event(0);
+		let changes = batch.read(script, &mut fixture.tree, &fixture.vfs, None).unwrap();
+		assert_eq!(changes.updates[0].id, script);
 	}
 
 	#[test]

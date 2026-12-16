@@ -60,9 +60,6 @@ impl Commands {
 			}
 			return Ok(());
 		}
-		let Some(bundle) = registry_bundle::parsed() else {
-			bail!("The embedded command registry does not parse — this binary was built from a broken docs bundle");
-		};
 		if names
 			.first()
 			.is_some_and(|name| matches!(*name, "types" | "values" | "value-types"))
@@ -77,6 +74,9 @@ impl Commands {
 			println!("{}", serde_json::to_string_pretty(&payload)?);
 			return Ok(());
 		}
+		let Some(bundle) = registry_bundle::parsed() else {
+			bail!("The embedded command registry does not parse — this binary was built from a broken docs bundle");
+		};
 		let empty = Vec::new();
 		let commands = bundle.get("commands").and_then(Value::as_array).unwrap_or(&empty);
 		if let Some(name) = names.first() {
@@ -103,7 +103,7 @@ impl Commands {
 			println!("{}", serde_json::to_string_pretty(&payload)?);
 			return Ok(());
 		}
-		println!("{}", serde_json::to_string_pretty(&compact_index(&bundle, commands))?);
+		println!("{}", serde_json::to_string_pretty(&compact_index(bundle, commands))?);
 		Ok(())
 	}
 }
@@ -317,6 +317,7 @@ impl Context {
 
 		let commands = if self.full_commands {
 			registry_bundle::parsed()
+				.cloned()
 				.unwrap_or_else(|| json!({ "error": "the embedded command registry does not parse in this build" }))
 		} else {
 			json!({
