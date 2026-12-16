@@ -4433,6 +4433,7 @@ dependencies = [
  "rbx_reflection_database",
  "rbx_xml",
  "reqwest 0.12.28",
+ "ring",
  "rmp-serde",
  "rmpv",
  "roblox_install",

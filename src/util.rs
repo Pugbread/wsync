@@ -12,6 +12,29 @@ use std::{env, path::PathBuf, process::Command};
 
 use crate::{ext::ResultExt, Properties};
 
+/// The same SHA-256 implementation already linked by rustls. It can use
+/// CPU digest instructions on the Apple Silicon desktop builds too.
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
+	ring::digest::digest(&ring::digest::SHA256, bytes)
+		.as_ref()
+		.try_into()
+		.expect("SHA-256 yields 32 bytes")
+}
+
+pub(crate) fn digest_hex(hash: &[u8; 32]) -> String {
+	const DIGITS: &[u8; 16] = b"0123456789abcdef";
+	let mut result = String::with_capacity(64);
+	for &byte in hash {
+		result.push(DIGITS[usize::from(byte >> 4)] as char);
+		result.push(DIGITS[usize::from(byte & 15)] as char);
+	}
+	result
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+	digest_hex(&sha256(bytes))
+}
+
 /// Returns the `.wsync` directory
 pub fn get_wsync_dir() -> Result<PathBuf> {
 	let user_dirs = UserDirs::new().context("Failed to get user directory")?;
@@ -206,6 +229,16 @@ pub fn parse_ref(hex: &str) -> Result<rbx_dom_weak::types::Ref> {
 mod tests {
 	use super::*;
 	use rbx_dom_weak::types::Ref;
+
+	#[test]
+	fn transfer_digests_equal_the_existing_sha256_at_block_and_chunk_boundaries() {
+		use sha2::{Digest, Sha256};
+		let data: Vec<_> = (0..=65536).map(|n| (n % 256) as u8).collect();
+		for n in [0, 1, 55, 56, 63, 64, 65, 511, 1024, 65535, 65536, 65537] {
+			let bytes = &data[..n];
+			assert_eq!(sha256_hex(bytes), format!("{:x}", Sha256::digest(bytes)));
+		}
+	}
 
 	#[test]
 	fn ref_hex_round_trips() {

@@ -27,7 +27,6 @@ use log::trace;
 use rbx_dom_weak::{types::Variant, ustr};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, HashMap, HashSet},
@@ -69,7 +68,7 @@ fn normalize(text: &str) -> Cow<'_, str> {
 }
 
 fn sha256_hex(text: &str) -> String {
-	format!("{:x}", Sha256::digest(text.as_bytes()))
+	util::sha256_hex(text.as_bytes())
 }
 
 fn is_luau_file(path: &Path) -> bool {
@@ -816,7 +815,7 @@ mod tests {
 	fn normalize_folds_crlf_like_the_engine() {
 		assert_eq!(normalize("a\r\nb\n"), "a\nb\n");
 		assert_eq!(normalize("plain\n"), "plain\n");
-		// A lone CR is left alone, exactly as `content::normalize_source`
+		// A lone CR is left alone, as in the conflict engine
 		assert_eq!(normalize("a\rb"), "a\rb");
 	}
 

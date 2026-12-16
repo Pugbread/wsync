@@ -31,7 +31,6 @@ use rbx_dom_weak::{
 	ustr,
 };
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	fs,
@@ -393,7 +392,7 @@ fn verify_source(reference: &str, claim: &SourceClaim, assembled: Vec<u8>) -> Re
 		));
 	}
 
-	let digest = format!("{:x}", Sha256::digest(&assembled));
+	let digest = util::sha256_hex(&assembled);
 
 	if digest != claim.sha256 {
 		return Err(format!(
@@ -497,7 +496,7 @@ fn matching_sources(state: &AppState, claims: &HashMap<String, SourceClaim>) -> 
 		// Only use a comparison hash for a byte-exact manifest if the
 		// comparison cannot have normalized any line endings.
 		let digest = if source.contains('\r') {
-			format!("{:x}", Sha256::digest(source.as_bytes()))
+			util::sha256_hex(source.as_bytes())
 		} else if let Some(hash) = tree.script_hash(id) {
 			hash
 		} else {
@@ -887,7 +886,7 @@ fn fingerprint_dir(dir: &Path) -> Result<BTreeMap<PathBuf, [u8; 32]>, String> {
 				let bytes = fs::read(&path)?;
 				let relative = path.strip_prefix(base).unwrap_or(&path).to_owned();
 
-				fingerprint.insert(relative, Sha256::digest(&bytes).into());
+				fingerprint.insert(relative, util::sha256(&bytes));
 			}
 		}
 

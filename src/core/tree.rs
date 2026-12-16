@@ -4,7 +4,6 @@ use rbx_dom_weak::{
 	types::{Ref, Variant},
 	ustr, Instance, InstanceBuilder, WeakDom,
 };
-use sha2::{Digest, Sha256};
 use std::{
 	collections::HashMap,
 	path::{Path, PathBuf},
@@ -16,12 +15,11 @@ use super::{meta::Meta, snapshot::Snapshot};
 /// The comparison digest folds CRLF but preserves a lone carriage return.
 /// Bulk transfers have a separate, raw-byte manifest.
 pub fn source_hash(source: &str) -> String {
-	let digest = if source.contains('\r') {
-		Sha256::digest(source.replace("\r\n", "\n").as_bytes())
+	if source.contains('\r') {
+		crate::util::sha256_hex(source.replace("\r\n", "\n").as_bytes())
 	} else {
-		Sha256::digest(source.as_bytes())
-	};
-	format!("{digest:x}")
+		crate::util::sha256_hex(source.as_bytes())
+	}
 }
 
 #[derive(Debug)]
