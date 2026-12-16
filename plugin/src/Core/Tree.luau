@@ -40,7 +40,7 @@ function Tree:insertInstance(instance: Instance, id: Types.Ref, meta: Types.Meta
 	self.instanceMap[strId] = instance
 	self.idMap[instance] = strId
 
-	self:insertMeta(id, meta)
+	self.metaMap[strId] = meta
 end
 
 function Tree:updateInstance(id: Types.Ref, instance: Instance)
@@ -55,6 +55,10 @@ function Tree:updateInstance(id: Types.Ref, instance: Instance)
 
 	self.instanceMap[strId] = instance
 	self.idMap[instance] = strId
+end
+
+function Tree:isTracked(instance: Instance): boolean
+	return self.idMap[instance] ~= nil
 end
 
 function Tree:getId(instance: Instance): Types.Ref?

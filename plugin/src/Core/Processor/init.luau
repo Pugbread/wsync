@@ -62,7 +62,10 @@ end
 function Processor:init(snapshot: Types.Snapshot, initialSyncPriority: string): Types.Changes
 	Log.trace("Hydrating initial snapshot..")
 
-	self:hydrate(snapshot, game)
+	-- This synchronous pass is the only owner of the inspected drafts
+	-- and child arrays. Re-pairing alone never retains either.
+	local inspected = if initialSyncPriority ~= "None" then { sources = {}, children = {}, excluded = {} } else nil
+	self:hydrate(snapshot, game, inspected)
 
 	if initialSyncPriority == "None" then
 		return Changes.new()
@@ -73,7 +76,7 @@ function Processor:init(snapshot: Types.Snapshot, initialSyncPriority: string): 
 	local changes = Changes.new()
 
 	for _, child in snapshot.children do
-		self:diff(child, snapshot.id, initialSyncPriority == "Client", changes)
+		self:diff(child, snapshot.id, initialSyncPriority == "Client", changes, inspected)
 	end
 
 	if initialSyncPriority == "Server" and not Config:get("OverridePackages") then
@@ -91,47 +94,87 @@ function Processor:init(snapshot: Types.Snapshot, initialSyncPriority: string): 
 	return changes
 end
 
-function Processor:hydrate(snapshot: Types.Snapshot, instance: Instance)
+type Inspected = {
+	sources: { [Instance]: string },
+	excluded: { [Instance]: boolean },
+	children: { [Instance]: { Instance } },
+}
+
+function Processor:hydrate(snapshot: Types.Snapshot, instance: Instance, inspected: Inspected?)
 	self.tree:insertInstance(instance, snapshot.id, snapshot.meta)
 
 	if #snapshot.children == 0 then
 		return
 	end
 
-	-- Queue only names and classes requested by disk. Studio siblings with
-	-- the same name and class are consumed in GetChildren order, skipping
-	-- exclusion markers without taking a match from another sibling.
+	-- A unique name needs just its disk index. Allocate class queues
+	-- only for duplicates. Consume matches in Studio order and hydrate in
+	-- disk order, skipping ignored instances without consuming a match.
 	local wanted = {}
-	for _, entry in snapshot.children do
+	for index, entry in snapshot.children do
 		local classes = wanted[entry.name]
 		if not classes then
-			classes = {}
+			wanted[entry.name] = index
+			continue
+		end
+		if type(classes) == "number" then
+			classes = { [snapshot.children[classes].class] = { first = 1, classes } }
 			wanted[entry.name] = classes
 		end
-		if not classes[entry.class] then
-			classes[entry.class] = { first = 1 }
+		local queue = classes[entry.class]
+		if not queue then
+			queue = { first = 1 }
+			classes[entry.class] = queue
 		end
+		table.insert(queue, index)
 	end
 
-	for _, child in instance:GetChildren() do
+	local matched = table.create(#snapshot.children)
+	local children = instance:GetChildren()
+	if inspected then
+		inspected.children[instance] = children
+	end
+	for _, child in children do
 		local classes = wanted[child.Name]
-		local queue = classes and classes[child.ClassName]
+		if not classes then
+			continue
+		end
+		local queue, index
+		if type(classes) == "number" then
+			if snapshot.children[classes].class ~= child.ClassName then
+				continue
+			end
+			index = classes
+		else
+			queue = classes[child.ClassName]
+			index = queue and queue[queue.first]
+			if not index then
+				continue
+			end
+		end
+
+		local excluded, source = ReadProcessor.isExcluded(child)
+		if excluded then
+			self.read:markExcluded(child)
+			if inspected then
+				inspected.excluded[child] = true
+			end
+			continue
+		end
+		if inspected and source then
+			inspected.sources[child] = source
+		end
+		matched[index] = child
 		if queue then
-			table.insert(queue, child)
+			queue.first += 1
+		else
+			wanted[child.Name] = nil
 		end
 	end
 
-	for _, entry in snapshot.children do
-		local queue = wanted[entry.name][entry.class]
-		while queue.first <= #queue do
-			local child = queue[queue.first]
-			queue.first += 1
-			if ReadProcessor.isExcluded(child) then
-				self.read:markExcluded(child)
-			else
-				self:hydrate(entry, child)
-				break
-			end
+	for index, entry in snapshot.children do
+		if matched[index] then
+			self:hydrate(entry, matched[index], inspected)
 		end
 	end
 end
@@ -140,7 +183,8 @@ function Processor:diff(
 	snapshot: Types.Snapshot,
 	parent: Types.Ref,
 	clientPriority: boolean,
-	batch: Types.Changes?
+	batch: Types.Changes?,
+	inspected: Inspected?
 ): Types.Changes
 	-- Descendants append directly to the same batch in traversal order.
 	local changes = batch or Changes.new()
@@ -171,51 +215,36 @@ function Processor:diff(
 		and (not clientPriority or ReadProcessor.shouldSyncProperties(instance))
 	then
 		local updatedProperties = {}
+		local source = inspected and inspected.sources[instance]
 
 		for property, default in Dom.getDefaultProperties(instance.ClassName) do
 			local value = snapshot.properties[property]
 
-			if value then
-				local readSuccess, instanceValue = Dom.readProperty(instance, property)
+			-- On Rojo scope a property disk does not name is left alone.
+			if not value and not SyncScope.resetsUnnamedProperties() then
+				continue
+			end
 
-				if not readSuccess then
-					local err = Error.new(Error.ReadFailed, property, instance, instanceValue.kind)
-					Log.warn(err)
+			local readSuccess, instanceValue
+			if property == "Source" and source ~= nil then
+				readSuccess, instanceValue = true, source
+			else
+				readSuccess, instanceValue = Dom.readProperty(instance, property)
+			end
+			if not readSuccess then
+				Log.warn(Error.new(Error.ReadFailed, property, instance, instanceValue.kind))
+				continue
+			end
 
-					continue
-				end
+			local encoded = value or default
+			local decodeSuccess, snapshotValue = Dom.EncodedValue.decode(encoded)
+			if value and not decodeSuccess then
+				Log.warn(Error.new(Error.DecodeFailed, property, value))
+				continue
+			end
 
-				local decodeSuccess, snapshotValue = Dom.EncodedValue.decode(value)
-
-				if not decodeSuccess then
-					local err = Error.new(Error.DecodeFailed, property, value)
-					Log.warn(err)
-
-					continue
-				end
-
-				if not equals(instanceValue, snapshotValue) then
-					updatedProperties[property] = value
-				end
-
-				-- If snapshot does not have the property we want it to be default —
-				-- except on Rojo scope, where a property disk does not name is left
-				-- exactly as Studio has it, as Rojo leaves it
-			elseif SyncScope.resetsUnnamedProperties() then
-				local readSuccess, instanceValue = Dom.readProperty(instance, property)
-
-				if not readSuccess then
-					local err = Error.new(Error.ReadFailed, property, instance, instanceValue.kind)
-					Log.warn(err)
-
-					continue
-				end
-
-				local _, defaultValue = Dom.EncodedValue.decode(default)
-
-				if not equals(instanceValue, defaultValue) then
-					updatedProperties[property] = default
-				end
+			if not equals(instanceValue, snapshotValue) then
+				updatedProperties[property] = encoded
 			end
 		end
 
@@ -228,12 +257,18 @@ function Processor:diff(
 		end
 	end
 
-	-- Refs are buffers. Index by their bytes, as Tree does, because getId
-	-- returns a fresh buffer. The diff below still follows Studio order.
-	local byId = {}
+	local children = (inspected and inspected.children[instance]) or instance:GetChildren()
+	if #children == 0 and #snapshot.children == 0 then
+		return changes
+	end
+
+	-- Use the paired object directly. A buffer round trip per child would
+	-- allocate another ref and re-encode it just to look it up again.
+	local byInstance = {}
 	for _, child in snapshot.children do
-		if self.tree:getInstance(child.id) then
-			byId[buffer.tostring(child.id)] = child
+		local paired = self.tree:getInstance(child.id)
+		if paired then
+			byInstance[paired] = child
 		elseif not codeScope or SyncScope.isCodeClass(child.class) then
 			changes:add(child, snapshot.id)
 		end
@@ -244,12 +279,18 @@ function Processor:diff(
 	-- the diff as Studio-only entries — the daemon writes them to disk, never
 	-- the reverse — while every other class stays out structurally (the
 	-- KeepUnknowns guarantee).
-	for _, child in instance:GetChildren() do
-		local childId = self.tree:getId(child)
+	for _, child in children do
+		local childSnapshot = byInstance[child]
 
-		if childId then
-			local childSnapshot = byId[buffer.tostring(childId)]
-			self:diff(childSnapshot, snapshot.id, clientPriority, changes)
+		if childSnapshot then
+			self:diff(childSnapshot, snapshot.id, clientPriority, changes, inspected)
+		elseif codeScope and not SyncScope.isCodeClass(child.ClassName) then
+			-- A mapped container went through the paired branch above.
+			-- Other non-code objects cannot enter this projection.
+			continue
+		elseif (inspected and inspected.excluded[child]) or self.tree:isTracked(child) then
+			-- Matched elsewhere or already excluded during this pass.
+			continue
 		elseif ReadProcessor.isExcluded(child) then
 			-- `AvoidSync` / `--!ignoresync` (SyncScope): not Studio-only
 			-- content for the daemon to write out — the instance is in
@@ -264,10 +305,11 @@ function Processor:diff(
 			-- singletons, taking every script beneath them out of the diff with
 			-- them. Full scope can still reverse a removal back into Studio, so
 			-- there the class must stay creatable.
-			local studioOnly = if codeScope
-				then SyncScope.isCodeClass(child.ClassName)
-				else (clientPriority or not (snapshot.meta.keepUnknowns or Config:get("KeepUnknowns")))
+			local studioOnly = codeScope
+				or (
+					(clientPriority or not (snapshot.meta.keepUnknowns or Config:get("KeepUnknowns")))
 					and Dom.isCreatable(child.ClassName)
+				)
 
 			if studioOnly then
 				changes:remove(child)

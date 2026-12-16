@@ -68,7 +68,7 @@ function Core.new(host: string?, port: string?)
 	self.transport = nil :: Transport.Transport?
 	self.processor = nil
 	self.watcher = Watcher.new(function(instance: Instance)
-		return self.tree:getId(instance) ~= nil
+		return self.tree:isTracked(instance)
 	end)
 	self.executor = Executor.new()
 	-- Divergence coordinator (Design §7 as amended) — created in `run` when a
