@@ -396,6 +396,8 @@ pub struct FakePluginScript {
 	pub batch_sources: bool,
 	/// Simulated time in the editor per source request, for the transfer benchmark.
 	pub source_read_delay: Duration,
+	/// Optional return-trip delay. Unlike editor work it can overlap reads.
+	pub source_reply_lag: Duration,
 	/// Refs whose served bytes are corrupted (first byte flipped) while the
 	/// claims still advertise the original digest
 	pub corrupt: HashSet<String>,
@@ -472,6 +474,7 @@ pub async fn spawn_fake_plugin(daemon: &TestDaemon, name: &str, script: FakePlug
 
 	let task_events = events.clone();
 	let task_frames = frames.clone();
+	let replies = outbound_tx.downgrade();
 
 	let handle = tokio::spawn(async move {
 		loop {
@@ -615,7 +618,17 @@ pub async fn spawn_fake_plugin(daemon: &TestDaemon, name: &str, script: FakePlug
 				_ => err_response(request_id, "UNKNOWN_OP", "fake plugin does not serve this op"),
 			};
 
-			socket.send(Message::Text(response.to_string())).await.ok();
+			if op == "source_read" && !script.source_reply_lag.is_zero() {
+				let Some(sender) = replies.upgrade() else { break };
+				let delay = script.source_reply_lag;
+				let text = response.to_string();
+				tokio::spawn(async move {
+					tokio::time::sleep(delay).await;
+					sender.send(text).ok();
+				});
+			} else {
+				socket.send(Message::Text(response.to_string())).await.ok();
+			}
 		}
 	});
 

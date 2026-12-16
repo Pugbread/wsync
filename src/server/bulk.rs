@@ -24,6 +24,7 @@ use axum::{
 };
 use base64::Engine;
 use chrono::{NaiveDateTime, Utc};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use log::{debug, info, warn};
 use path_clean::PathClean;
 use rbx_dom_weak::{
@@ -32,7 +33,8 @@ use rbx_dom_weak::{
 };
 use serde_json::{json, Map, Value};
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+	cmp::Reverse,
+	collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
 	sync::Mutex,
@@ -98,6 +100,21 @@ impl std::fmt::Display for PluginCallError {
 	}
 }
 
+/// A failed batch drops its other in-flight reads. Remove their reply
+/// slots immediately even when the peer never answers those requests.
+struct PendingRequest<'a> {
+	state: &'a AppState,
+	id: Option<u32>,
+}
+
+impl Drop for PendingRequest<'_> {
+	fn drop(&mut self) {
+		if let Some(id) = self.id {
+			self.state.ws.abort_request(id);
+		}
+	}
+}
+
 /// Sends one request to the connected WS plugin and awaits its response
 pub async fn plugin_request(
 	state: &AppState,
@@ -109,6 +126,10 @@ pub async fn plugin_request(
 
 	let request_id = state.ws.next_request_id();
 	let receiver = state.ws.register_request(request_id);
+	let mut pending = PendingRequest {
+		state,
+		id: Some(request_id),
+	};
 
 	let frame = ServerFrame::Request {
 		request_id,
@@ -118,8 +139,6 @@ pub async fn plugin_request(
 	};
 
 	if frames.try_send(frame.to_text()).is_err() {
-		state.ws.abort_request(request_id);
-
 		return Err(PluginCallError::transport(
 			"Plugin outbound queue is overloaded or the plugin disconnected",
 		));
@@ -127,6 +146,8 @@ pub async fn plugin_request(
 
 	match tokio::time::timeout(Duration::from_millis(timeout_ms), receiver).await {
 		Ok(Ok(response)) => {
+			// resolve_request took this slot before delivering the response.
+			pending.id = None;
 			if response.ok {
 				Ok(response.value.unwrap_or(Value::Null))
 			} else {
@@ -144,14 +165,10 @@ pub async fn plugin_request(
 		Ok(Err(_)) => Err(PluginCallError::transport(
 			"Studio plugin disconnected before answering",
 		)),
-		Err(_) => {
-			state.ws.abort_request(request_id);
-
-			Err(PluginCallError {
-				code: codes::TIMEOUT.to_owned(),
-				message: format!("No plugin response to {op} within {timeout_ms} ms"),
-			})
-		}
+		Err(_) => Err(PluginCallError {
+			code: codes::TIMEOUT.to_owned(),
+			message: format!("No plugin response to {op} within {timeout_ms} ms"),
+		}),
 	}
 }
 
@@ -430,14 +447,58 @@ async fn pull_source(state: &AppState, reference: &str, claim: &SourceClaim) -> 
 	}
 }
 
-async fn pull_group(
-	state: &AppState,
-	entries: &[(&String, &SourceClaim)],
-	sources: &mut HashMap<String, Vec<u8>>,
-) -> Result<(), String> {
-	if let [(reference, claim)] = entries {
-		sources.insert((*reference).clone(), pull_source(state, reference, claim).await?);
-		return Ok(());
+type SourceGroup<'a> = Vec<(&'a String, &'a SourceClaim)>;
+
+// At most 768 KiB of raw source responses in flight. Large scripts keep
+// their sequential offset cursor and older peers still receive one at a time.
+const SOURCE_GROUPS_IN_FLIGHT: usize = 3;
+
+/// Distribute the largest scripts across the minimum possible number of
+/// groups first. Open another group only if even the lightest remaining one
+/// cannot fit a part. Neither the count nor byte limit may be exceeded.
+fn source_groups(mut small: SourceGroup<'_>) -> Vec<SourceGroup<'_>> {
+	let bytes: u64 = small.iter().map(|(_, claim)| claim.bytes.max(1)).sum();
+	let target = small
+		.len()
+		.div_ceil(SOURCE_BATCH_MAX_PARTS)
+		.max(bytes.div_ceil(SOURCE_BATCH_MAX_BYTES) as usize);
+	if target == 0 {
+		return Vec::new();
+	}
+	if target == 1 {
+		return vec![small];
+	}
+	small.sort_unstable_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| a.0.cmp(b.0)));
+	let mut groups = vec![Vec::new(); target];
+	let mut space: BinaryHeap<_> = (0..target).map(|i| Reverse((0u64, 0usize, i))).collect();
+
+	for (reference, claim) in small {
+		let cost = claim.bytes.max(1);
+		let (used, index) = match space.peek() {
+			Some(&Reverse((used, _, index))) if used + cost <= SOURCE_BATCH_MAX_BYTES => {
+				space.pop();
+				(used, index)
+			}
+			_ => {
+				groups.push(Vec::new());
+				(0, groups.len() - 1)
+			}
+		};
+		let group = &mut groups[index];
+		group.push((reference, claim));
+		if group.len() < SOURCE_BATCH_MAX_PARTS && used + cost < SOURCE_BATCH_MAX_BYTES {
+			space.push(Reverse((used + cost, group.len(), index)));
+		}
+	}
+	groups
+}
+
+async fn pull_group(state: &AppState, entries: SourceGroup<'_>) -> Result<Vec<(String, Vec<u8>)>, String> {
+	if let [(reference, claim)] = entries.as_slice() {
+		return Ok(vec![(
+			(*reference).clone(),
+			pull_source(state, reference, claim).await?,
+		)]);
 	}
 
 	let requests: Vec<_> = entries
@@ -459,7 +520,8 @@ async fn pull_group(
 		));
 	}
 
-	for (&(reference, claim), part) in entries.iter().zip(parts) {
+	let mut verified = Vec::with_capacity(entries.len());
+	for ((reference, claim), part) in entries.into_iter().zip(parts) {
 		if part.get("ref").and_then(Value::as_str) != Some(reference) {
 			return Err(format!("batched source_read: missing or out-of-order ref {reference}"));
 		}
@@ -467,9 +529,9 @@ async fn pull_group(
 		if !append_part(part, reference, claim, &mut bytes)? {
 			return Err(format!("batched source_read for {reference}: incomplete source"));
 		}
-		sources.insert(reference.clone(), verify_source(reference, claim, bytes)?);
+		verified.push((reference.clone(), verify_source(reference, claim, bytes)?));
 	}
-	Ok(())
+	Ok(verified)
 }
 
 /// A single differing script can send the whole root through this path.
@@ -523,28 +585,31 @@ async fn pull_sources(
 	} else {
 		HashMap::with_capacity(claims.len())
 	};
-	let mut group = Vec::new();
-	let mut bytes = 0;
+	let mut small = Vec::new();
 	for (reference, claim) in claims {
 		if batch && sources.contains_key(reference) {
 			continue;
 		}
-		if !batch || claim.bytes > SOURCE_READ_CHUNK_BYTES {
+		if batch && claim.bytes <= SOURCE_READ_CHUNK_BYTES {
+			small.push((reference, claim));
+		} else {
 			sources.insert(reference.clone(), pull_source(state, reference, claim).await?);
-			continue;
 		}
-
-		let cost = claim.bytes.max(1);
-		if group.len() == SOURCE_BATCH_MAX_PARTS || bytes + cost > SOURCE_BATCH_MAX_BYTES {
-			pull_group(state, &group, &mut sources).await?;
-			group.clear();
-			bytes = 0;
-		}
-		group.push((reference, claim));
-		bytes += cost;
 	}
-	if !group.is_empty() {
-		pull_group(state, &group, &mut sources).await?;
+
+	// Each group owns distinct refs and completes independently. Reply IDs
+	// select the request, then ref, length, EOF and SHA are verified within it.
+	let mut inflight = FuturesUnordered::new();
+	for group in source_groups(small) {
+		inflight.push(pull_group(state, group));
+		if inflight.len() == SOURCE_GROUPS_IN_FLIGHT {
+			if let Some(result) = inflight.next().await {
+				sources.extend(result?);
+			}
+		}
+	}
+	while let Some(result) = inflight.next().await {
+		sources.extend(result?);
 	}
 	Ok(sources)
 }
