@@ -19,10 +19,12 @@ function SourceHash.clear()
 	count = 0
 end
 
-function SourceHash.hex(instance: Instance, text: string): string
+--- The second result counts only bytes actually hashed so a warm verify
+--- does not spend its hash budget again on unchanged scripts.
+function SourceHash.hexWithWork(instance: Instance, text: string): (string, number)
 	local old = records[instance]
 	if old and old.text == text then
-		return old.digest
+		return old.digest, 0
 	end
 
 	local digest = BufferHash.hex(buffer.fromstring(text))
@@ -40,7 +42,11 @@ function SourceHash.hex(instance: Instance, text: string): string
 		bytes += #text
 		count += 1
 	end
-	return digest
+	return digest, #text
+end
+
+function SourceHash.hex(instance: Instance, text: string): string
+	return (SourceHash.hexWithWork(instance, text))
 end
 
 return SourceHash

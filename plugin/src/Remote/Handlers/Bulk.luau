@@ -65,6 +65,7 @@ Bulk.LIMITS = {
 local SKIP_SOURCE: { [string]: boolean } = { Source = true }
 
 local session: Session? = nil
+local epoch = 0
 local cache = SourceCache.new()
 
 -- Transfer-local minted refs for untracked instances, stable across repeated
@@ -79,12 +80,19 @@ local oldestMint = math.huge
 --------------------------------------------------------------------------------
 
 local function clearTransferState()
+	epoch += 1
 	SourceCache.clear(cache)
 	SourceHash.clear()
 	oldestMint = math.huge
 	table.clear(mintedInstances)
 	table.clear(mintedRefs)
 	table.clear(mintedTouched)
+end
+
+--- Also changes when the transport drops before Core detaches. A paged
+--- verify is only valid on the connection that requested its first page.
+function Bulk.transferEpoch(): number
+	return epoch
 end
 
 --- Core wires the active session in after the processor hydrates.

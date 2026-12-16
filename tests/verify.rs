@@ -419,3 +419,71 @@ fn verify_includes_disk_hazard_errors() {
 		.iter()
 		.all(|path| path.as_str().unwrap().starts_with("src/Twice/")));
 }
+
+#[test]
+fn paged_verification_uses_one_walk_and_restarts_if_the_snapshot_expires() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use wsync::constants::VERIFY_TREE_PAGE;
+
+	for expire in [true, false] {
+		let dir = scratch_project_scoped(tree(), &[("src/Only.luau", "return true")], Some("code"));
+		let daemon = start_daemon_in(dir);
+		let calls = Arc::new(AtomicUsize::new(0));
+		let requests = calls.clone();
+		spawn_cli_plugin(
+			&daemon,
+			"paged-verify",
+			Arc::new(move |op, args| match op {
+				"verify_sources" => CliAnswer::Value(json!({ "results": [] })),
+				"verify_tree" => {
+					let n = requests.fetch_add(1, Ordering::SeqCst);
+					match n {
+						0 => {
+							assert_eq!(args["snapshot"], true);
+							assert_eq!(args["offset"], 0);
+							CliAnswer::Value(json!({
+								"scripts": vec![json!({"path": "ReplicatedStorage/Before"}); VERIFY_TREE_PAGE],
+								"total": VERIFY_TREE_PAGE + 1, "nodes": VERIFY_TREE_PAGE + 2,
+								"duplicates": [{"name": "Before"}], "pageToken": 82
+							}))
+						}
+						1 => {
+							assert_eq!(args["pageToken"], 82);
+							assert_eq!(args["offset"], VERIFY_TREE_PAGE);
+							if expire {
+								CliAnswer::Value(json!({"stalePage": true}))
+							} else {
+								CliAnswer::Value(json!({
+									"scripts": [{"path": "ReplicatedStorage/Last"}],
+									"total": VERIFY_TREE_PAGE + 1, "pageToken": 82
+								}))
+							}
+						}
+						2 if expire => {
+							assert_eq!(args["offset"], 0);
+							assert!(args.get("snapshot").is_none() && args.get("pageToken").is_none());
+							CliAnswer::Value(json!({
+								"scripts": [{"path": "ReplicatedStorage/After"}],
+								"total": 1, "nodes": 2, "duplicates": []
+							}))
+						}
+						_ => panic!("unexpected walk"),
+					}
+				}
+				_ => CliAnswer::Failure("UNKNOWN_OP", "unexpected operation"),
+			}),
+		);
+		let report = cli_json(&run_verify(&daemon, &["--no-wait", "--raw"]));
+		if expire {
+			assert_eq!(calls.load(Ordering::SeqCst), 3);
+			assert_eq!(report["checked"]["studioScripts"], 1);
+			assert_eq!(report["counts"]["duplicateSiblings"], 0);
+			assert_eq!(report["studioWalk"]["nodes"], 2);
+			assert_eq!(paths(&report, "missingOnDisk"), ["ReplicatedStorage/After"]);
+		} else {
+			assert_eq!(calls.load(Ordering::SeqCst), 2);
+			assert_eq!(report["checked"]["studioScripts"], VERIFY_TREE_PAGE + 1);
+			assert_eq!(report["counts"]["duplicateSiblings"], 1);
+		}
+	}
+}

@@ -81,6 +81,17 @@ function methods:IsA(className: string): boolean
 	return table.find(ANCESTRY[self.__props.ClassName], className) ~= nil
 end
 
+function methods:IsDescendantOf(ancestor)
+	local current = self.Parent
+	while current do
+		if current == ancestor then
+			return true
+		end
+		current = current.Parent
+	end
+	return false
+end
+
 function methods:GetChildren()
 	return table.clone(self.__children)
 end

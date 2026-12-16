@@ -451,11 +451,7 @@ fn op_failure(op: &str, err: bulk::PluginCallError) -> Json<Value> {
 /// Caps one category list (sorted by path, so reports are stable),
 /// remembering how many entries were cut
 fn bounded(mut list: Vec<Value>, key: &str, truncated: &mut Map<String, Value>) -> Value {
-	list.sort_by(|a, b| {
-		let path = |value: &Value| value.get("path").or_else(|| value.get("parent")).map(Value::to_string);
-
-		path(a).cmp(&path(b))
-	});
+	list.sort_by_cached_key(|value| value.get("path").or_else(|| value.get("parent")).map(Value::to_string));
 
 	if list.len() > VERIFY_LIST_LIMIT {
 		truncated.insert(key.to_owned(), json!(list.len() - VERIFY_LIST_LIMIT));
@@ -464,6 +460,14 @@ fn bounded(mut list: Vec<Value>, key: &str, truncated: &mut Map<String, Value>) 
 	} else {
 		Value::Array(list)
 	}
+}
+
+fn take_array(value: &mut Value, field: &str) -> Vec<Value> {
+	value
+		.get_mut(field)
+		.and_then(Value::as_array_mut)
+		.map(std::mem::take)
+		.unwrap_or_default()
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -505,19 +509,15 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 	let backlog = state.backlog.to_json();
 	let core = state.core.clone();
 
-	let side = match tokio::task::spawn_blocking(move || {
-		let side = collect(&core, &backlog);
-		let hazards = disk_hazards(&core);
-
-		(side, hazards)
-	})
-	.await
-	{
+	// These independent reads both drop their metadata locks before I/O.
+	let disk = core.clone();
+	let (side, hazards) = match tokio::try_join!(
+		tokio::task::spawn_blocking(move || collect(&core, &backlog)),
+		tokio::task::spawn_blocking(move || disk_hazards(&disk))
+	) {
 		Ok(side) => side,
 		Err(err) => return failure("INTERNAL_ERROR", format!("The daemon-side scan failed: {err}")),
 	};
-
-	let (side, hazards) = side;
 
 	// Studio: per-ref presence and source hashes
 	let mut checks = Vec::new();
@@ -550,10 +550,10 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 		}
 	}
 
-	let mut studio: HashMap<String, Value> = HashMap::new();
+	let mut studio: HashMap<String, Value> = HashMap::with_capacity(checks.len());
 
 	for entries in chunk(checks) {
-		let answer = match bulk::plugin_request(
+		let mut answer = match bulk::plugin_request(
 			&state,
 			"verify_sources",
 			json!({ "entries": entries }),
@@ -565,9 +565,9 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 			Err(err) => return op_failure("verify_sources", err),
 		};
 
-		for result in answer.get("results").and_then(Value::as_array).into_iter().flatten() {
-			if let Some(reference) = str_field(result, "ref") {
-				studio.insert(reference.to_owned(), result.clone());
+		for result in take_array(&mut answer, "results") {
+			if let Some(reference) = str_field(&result, "ref") {
+				studio.insert(reference.to_owned(), result);
 			}
 		}
 	}
@@ -577,33 +577,41 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 	let mut studio_duplicates = Vec::new();
 	let mut walk = json!({});
 	let mut offset = 0;
+	let mut token: Option<u64> = None;
+	let mut retry_live = false;
 
 	loop {
-		let answer = match bulk::plugin_request(
-			&state,
-			"verify_tree",
-			json!({ "roots": side.roots, "offset": offset, "limit": VERIFY_TREE_PAGE }),
-			VERIFY_OP_TIMEOUT_MS,
-		)
-		.await
-		{
+		let mut args = json!({ "roots": side.roots, "offset": offset, "limit": VERIFY_TREE_PAGE });
+		if let Some(id) = token {
+			args["pageToken"] = json!(id);
+		} else if offset == 0 && !retry_live {
+			// Older plugins ignore this hint and keep paging live.
+			args["snapshot"] = json!(true);
+		}
+
+		let mut answer = match bulk::plugin_request(&state, "verify_tree", args, VERIFY_OP_TIMEOUT_MS).await {
 			Ok(answer) => answer,
 			Err(err) => return op_failure("verify_tree", err),
 		};
 
-		let page = answer
-			.get("scripts")
-			.and_then(Value::as_array)
-			.cloned()
-			.unwrap_or_default();
-		let total = answer.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+		let received = answer.get("pageToken").and_then(Value::as_u64);
+		if token.is_some() && (token != received || answer.get("stalePage").and_then(Value::as_bool) == Some(true)) {
+			// An overlapping verify, expiration or reconnect replaced this
+			// walk. Discard every page and retry once with ordinary paging.
+			studio_scripts.clear();
+			offset = 0;
+			token = None;
+			retry_live = true;
+			continue;
+		}
+		if offset == 0 && !retry_live {
+			token = received;
+		}
 
+		let page = take_array(&mut answer, "scripts");
+		let total = answer.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
 		if offset == 0 {
-			studio_duplicates = answer
-				.get("duplicates")
-				.and_then(Value::as_array)
-				.cloned()
-				.unwrap_or_default();
+			studio_duplicates = take_array(&mut answer, "duplicates");
 			walk = json!({
 				"nodes": answer.get("nodes"),
 				"truncated": answer.get("truncated").and_then(Value::as_bool).unwrap_or(false),
@@ -612,13 +620,10 @@ pub async fn main(State(state): State<AppState>, body: Bytes) -> Json<Value> {
 		}
 
 		let count = page.len();
-
 		offset += count;
 		studio_scripts.extend(page);
 
-		// A short page is the last one; the bound stops a plugin that keeps
-		// answering full pages past its own total
-		if count < VERIFY_TREE_PAGE || offset >= total || offset > total + VERIFY_TREE_PAGE {
+		if count < VERIFY_TREE_PAGE || offset >= total {
 			break;
 		}
 	}

@@ -205,11 +205,11 @@ function Sync.ops.verify_sources(args: Args, _ctx)
 						-- Different sizes already decide it; skip the hash
 						result.match = false
 					else
-						local sha256 = SourceHash.hex(instance, text)
+						local sha256, hashed = SourceHash.hexWithWork(instance, text)
 
 						result.sha256 = sha256
 						result.match = sha256 == string.lower(entry.sha256)
-						hashedSinceYield += #text
+						hashedSinceYield += hashed
 
 						if hashedSinceYield >= Sync.LIMITS.hashYieldBytes then
 							hashedSinceYield = 0
@@ -237,7 +237,75 @@ function Sync.ops.verify_sources(args: Args, _ctx)
 	return { results = results }
 end
 
---- `verify_tree {roots: [{ref, path?}], offset?, limit?}` → `{scripts:
+-- A single opt-in walk per session, consumed in order. Retain only strings
+-- and counts, never instances. A replaced or expired walk cannot contribute a
+-- page to a different result. Old clients continue to request fresh slices.
+type Row = { path: string, class: string, ref: string?, parentRef: string? }
+type Walk = {
+	id: number,
+	epoch: number,
+	roots: { string },
+	scope: string,
+	scripts: { Row },
+	nodes: number,
+	truncated: boolean,
+	offset: number,
+}
+local cachedWalk: Walk? = nil
+local lastId = 0
+local MAX_CACHED_SCRIPTS = 20000
+local MAX_CACHED_PATH_BYTES = 4 * 1024 * 1024
+
+local function expireWalk(id: number)
+	if cachedWalk and cachedWalk.id == id then
+		cachedWalk = nil
+	end
+end
+
+local function slice(scripts: { Row }, offset: number, limit: number): { Row }
+	local count = math.max(0, math.min(#scripts - offset, limit))
+	local page = table.create(count)
+	if count > 0 then
+		table.move(scripts, offset + 1, offset + count, 1, page)
+	end
+	return page
+end
+
+local function nextPage(id: number, roots: { any }, offset: number, limit: number)
+	local walk = cachedWalk
+	if
+		not walk
+		or walk.id ~= id
+		or walk.epoch ~= Bulk.transferEpoch()
+		or offset ~= walk.offset
+		or walk.scope ~= SyncScope.get()
+		or #roots ~= #walk.roots
+	then
+		return { stalePage = true }
+	end
+	for index, ref in walk.roots do
+		if type(roots[index]) ~= "table" or roots[index].ref ~= ref then
+			return { stalePage = true }
+		end
+	end
+
+	local page = slice(walk.scripts, offset, limit)
+	walk.offset += #page
+	if walk.offset >= #walk.scripts then
+		cachedWalk = nil
+	end
+	return {
+		scripts = page,
+		total = #walk.scripts,
+		nodes = walk.nodes,
+		truncated = walk.truncated,
+		duplicates = {},
+		missingRoots = {},
+		pageToken = id,
+	}
+end
+
+--- `verify_tree {roots: [{ref, path?}], offset?, limit?, snapshot?, pageToken?}` → `{scripts:
 --- [{path, class, ref?, parentRef?}], total, nodes, truncated, missingRoots,
 --- duplicates}`. `scripts` is the `[offset, offset + limit)` slice of a
 --- deterministic walk; `duplicates` (same-named siblings) is only filled on
@@ -254,9 +322,17 @@ function Sync.ops.verify_tree(args: Args, _ctx)
 
 	local offset = optionalCount(args.offset, "offset", 0, math.huge)
 	local limit = optionalCount(args.limit, "limit", Sync.LIMITS.treeDefaultLimit, Sync.LIMITS.treeMaxLimit)
-	local codeScope = SyncScope.isCode()
+	if type(args.pageToken) == "number" then
+		return nextPage(args.pageToken, roots, offset, limit)
+	end
 
-	local scripts = {}
+	local epoch = Bulk.transferEpoch()
+	local scope = SyncScope.get()
+	local codeScope = SyncScope.isCode()
+	local cacheWalk = args.snapshot == true and offset == 0 and limit > 0
+	local pathBytes = 0
+	local total = 0
+	local scripts: { Row } = {}
 	local duplicates = {}
 	local missingRoots = {}
 	local nodes = 0
@@ -277,7 +353,8 @@ function Sync.ops.verify_tree(args: Args, _ctx)
 	end
 
 	-- Iterative depth-first walk: `{instance, nearest tracked ancestor ref}`
-	local stack: { { any } } = {}
+	local stack: { Instance } = {}
+	local parents: { [number]: string? } = {}
 
 	for index = #roots, 1, -1 do
 		local root = roots[index]
@@ -285,16 +362,15 @@ function Sync.ops.verify_tree(args: Args, _ctx)
 		local instance = if ref ~= nil then session.getInstanceForRef(ref) else nil
 
 		if instance ~= nil and isLive(instance) then
-			table.insert(stack, { instance, nil })
+			table.insert(stack, instance)
 		else
 			table.insert(missingRoots, if type(root) == "table" then tostring(root.ref) else tostring(root))
 		end
 	end
 
 	while #stack > 0 do
-		local frame = table.remove(stack) :: { any }
-		local instance = frame[1] :: Instance
-		local parentRef = frame[2] :: string?
+		local parentRef = parents[#stack]
+		local instance = table.remove(stack) :: Instance
 
 		nodes += 1
 
@@ -310,48 +386,78 @@ function Sync.ops.verify_tree(args: Args, _ctx)
 		local ref = refHex(instance)
 
 		if instance:IsA("LuaSourceContainer") then
-			table.insert(scripts, {
-				path = (Paths.pathOf(instance)),
-				class = instance.ClassName,
-				ref = ref,
-				parentRef = parentRef,
-			})
-		end
-
-		local children = {}
-		local byName: { [string]: { Instance } } = {}
-		local order = {}
-
-		for _, child in instance:GetChildren() do
-			if inScope(child) then
-				table.insert(children, child)
-
-				local group = byName[child.Name]
-
-				if group then
-					table.insert(group, child)
-				else
-					byName[child.Name] = { child }
-					table.insert(order, child.Name)
+			total += 1
+			if cacheWalk or (total > offset and total <= offset + limit) then
+				local path = Paths.pathOf(instance)
+				table.insert(scripts, { path = path, class = instance.ClassName, ref = ref, parentRef = parentRef })
+				if cacheWalk then
+					pathBytes += #path
+					if total > MAX_CACHED_SCRIPTS or pathBytes > MAX_CACHED_PATH_BYTES then
+						cacheWalk = false
+						scripts = slice(scripts, 0, limit)
+					end
 				end
 			end
 		end
 
-		for _, name in order do
-			local group = byName[name]
+		local children = instance:GetChildren()
+		local count = #children
+		if count == 0 then
+			continue
+		end
 
-			if #group > 1 and #duplicates < Sync.LIMITS.maxDuplicateGroups then
+		-- Compact GetChildren's array in place. Most sibling names are
+		-- unique, so allocate a group only at the second occurrence.
+		local collect = offset == 0 and count > 1 and #duplicates < Sync.LIMITS.maxDuplicateGroups
+		local first: { [string]: Instance } = {}
+		local groups: { [string]: { Instance } } = {}
+		local kept = 0
+		for index = 1, count do
+			local child = children[index]
+			if inScope(child) then
+				kept += 1
+				children[kept] = child
+				if collect then
+					local name = child.Name
+					local previous = first[name]
+					if previous then
+						local group = groups[name]
+						if group then
+							table.insert(group, child)
+						else
+							groups[name] = { previous, child }
+						end
+					else
+						first[name] = child
+					end
+				end
+			end
+		end
+
+		if next(groups) then
+			-- Emit in first-occurrence order, including interleaved groups.
+			for index = 1, kept do
+				if #duplicates >= Sync.LIMITS.maxDuplicateGroups then
+					break
+				end
+				local child = children[index]
+				local name = child.Name
+				local group = groups[name]
+				if not group or first[name] ~= child then
+					continue
+				end
+
 				local relevant = codeScope
-				local classes = {}
-
-				for _, member in group do
-					table.insert(classes, member.ClassName)
-
-					if SyncScope.isCodeClass(member.ClassName) or session.getRefForInstance(member) ~= nil then
+				local classes = table.create(#group)
+				for i, member in group do
+					classes[i] = member.ClassName
+					if
+						not relevant
+						and (SyncScope.isCodeClass(member.ClassName) or session.getRefForInstance(member) ~= nil)
+					then
 						relevant = true
 					end
 				end
-
 				if relevant then
 					table.insert(duplicates, {
 						parent = (Paths.pathOf(instance)),
@@ -363,27 +469,43 @@ function Sync.ops.verify_tree(args: Args, _ctx)
 			end
 		end
 
-		-- Reverse push keeps GetChildren order for the depth-first visit
 		local nextParent = ref or parentRef
-
-		for index = #children, 1, -1 do
-			table.insert(stack, { children[index], nextParent })
+		for index = kept, 1, -1 do
+			table.insert(stack, children[index])
+			parents[#stack] = nextParent
 		end
 	end
 
-	local page = {}
-
-	for index = offset + 1, math.min(offset + limit, #scripts) do
-		table.insert(page, scripts[index])
+	local pageToken: number? = nil
+	if cacheWalk and total > limit and #missingRoots == 0 and Bulk.transferEpoch() == epoch then
+		local ids = table.create(#roots)
+		for index, root in roots do
+			ids[index] = root.ref
+		end
+		lastId += 1
+		pageToken = lastId
+		cachedWalk = {
+			id = lastId,
+			epoch = epoch,
+			roots = ids,
+			scope = scope,
+			scripts = scripts,
+			nodes = nodes,
+			truncated = truncated,
+			offset = limit,
+		}
+		-- The timer holds a number only. A newer walk can replace this one.
+		task.delay(30, expireWalk, lastId)
 	end
 
 	return {
-		scripts = page,
-		total = #scripts,
+		scripts = if cacheWalk and total > limit then slice(scripts, 0, limit) else scripts,
+		total = total,
 		nodes = nodes,
 		truncated = truncated,
 		missingRoots = missingRoots,
-		duplicates = if offset == 0 then duplicates else {},
+		duplicates = duplicates,
+		pageToken = pageToken,
 	}
 end
 
