@@ -32,7 +32,10 @@
 
 local Policy = {}
 
-Policy.LOCAL_HOST = "127.0.0.1"
+-- Studio (Dec 2026) refuses plugin requests to 127.0.0.1 as a private IP
+-- but still allows the `localhost` name, which resolves to the same IPv4
+-- loopback the daemons and the broker bind
+Policy.LOCAL_HOST = "localhost"
 Policy.PORT_MIN = 7978
 Policy.PORT_MAX = 7990
 
