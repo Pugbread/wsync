@@ -1709,6 +1709,34 @@
       ]
     },
     {
+      "name": "mcp",
+      "title": "wsync mcp",
+      "category": "Studio control",
+      "description": "Calls Roblox StudioMCP for place management, plugin reload, background playtests, captures, targeted Luau and permission requests.",
+      "usage": "wsync mcp [--studio-id <id>] [--project <path>] [--place-id <id>] [--request <key> --reason <text>] <action>",
+      "examples": [
+        "wsync mcp studios",
+        "wsync mcp --project . state",
+        "wsync mcp --studio-id <id> places",
+        "wsync mcp --studio-id <id> open --id 123 --universe 456",
+        "wsync mcp --place-id 123 play",
+        "wsync mcp --place-id 123 eval --model server ./probe.luau",
+        "wsync mcp --place-id 123 capture --model client ./frame.jpg",
+        "wsync mcp --place-id 123 stop",
+        "wsync mcp --place-id 123 save",
+        "wsync mcp --place-id 123 reload",
+        "wsync mcp --place-id 123 close",
+        "wsync mcp --place-id 123 permissions"
+      ],
+      "notes": [
+        "Uses the StudioMCP executable bundled with Roblox Studio on macOS or StudioMCP on PATH. Set WSYNC_STUDIO_MCP to override. Output is JSON. No WSync daemon is required.",
+        "Select exactly one window. A project matches registered place IDs. Use --studio-id for local files or the Start Page. Run places and open from the Start Page. Open also accepts --file. Only close a place when authorized. Studio may prompt for unsaved changes. Recheck studios after opening or closing. Save only when authorized, after play stops. Saving never publishes.",
+        "Coordinate play and stop with other agents. Keep Studio open and unminimized. Use state to check available models. Eval requires an explicit model: edit persists, server and client affect only the test. Capture supports edit and client and refuses existing files.",
+        "Reload starts debugging user_WSync.rbxm or reruns the current in-memory copy. Only use reload --discard-working-copy to replace unsaved plugin edits with the installed file when authorized. Inspect returned warnings and errors.",
+        "Reload and cloud save check their required permission. For additional capabilities, repeat --request with keys from permissions and supply --reason. Only missing keys are requested. Approval needs an interactive terminal or the native MCP client's request_permission_change. Do not retry a declined request or replay an uncertain write."
+      ]
+    },
+    {
       "name": "debug",
       "title": "wsync debug",
       "category": "Studio control",
