@@ -589,16 +589,10 @@ fn exclusions(project: &ProjectFacts) -> String {
 fn playtesting(doc: &mut Doc) {
 	doc.blocks([
 		"## 1b. Playtesting is a separate environment",
-		"Roblox Studio playtesting creates a completely separate DataModel clone. The\n\
-		 Play/Solo/Run world and the edit-mode Studio workspace do not transfer\n\
-		 instance or script changes between each other. Script edits made while\n\
-		 playtesting run inside that temporary playtest DataModel and DO NOT mirror\n\
-		 back into the edit DataModel. WSync is connected to the edit DataModel and\n\
-		 this directory, not the playtest clone.",
-		"If you change code while a playtest is running, make the durable edit in this\n\
-		 directory or in the non-playtest Studio edit view. Do not assume a script\n\
-		 change made during Play/Solo/Run has synced just because it worked in the\n\
-		 playtest.",
+		"Studio creates a separate playtest clone. Server and Client changes are temporary. During a test, supported Studio MCP tools can explicitly target Edit for persistent changes. Verify the Studio ID, place ID and available DataModels before writing. Keep mapped source edits on disk. Verify sync and restart the test when loaded code needs to run again.",
+		"With Studio MCP available, keep one owner for both MCP and WSync. For background tests and captures keep Studio open and unminimized. MCP agent activity can keep rendering at full speed for 30 seconds after an action or up to 30 minutes during play. A WSync request alone does not guarantee this.",
+		"Use list_place and open_place for the requested target, then recheck Studio identity and WSync status. Use get_permissions and request_permission_change only for required access. Wait for approval. Save with save_place after stopping play and confirming authorization. The first save of a new place is manual. Publishing needs separate authorization and is unavailable in Team Create. Confirm unsaved work before close_place.",
+		"For plugin development, use the Studio MCP plugin skill when available. DebugPluginAsync loads a working copy. ReloadPluginAsync reruns its current instances without saving or rereading a replaced file. Inspect Output and test the widget. Check `wsync status` for a running build mismatch. Reopen Studio after a disk install if needed. Never infer plugin HTTP access from MCP permissions.",
 	]);
 }
 
@@ -1331,6 +1325,7 @@ pub fn agent_contract(input: &DocsInput) -> String {
 	doc.block("## Command and context budget");
 	doc.block("Read local files for normal code work. Use focused live reads for Studio-owned objects; wide trees, logs, source queries, snapshots and backlog listings need a task-specific reason. Validate touched files with narrow lint and any needed behavioral check. Never treat unrelated global drift or an error message saved as source as proof of an edit failure.");
 	doc.block("Commands can mix effects: inspect the exact subcommand (for example `attr ls` reads; `attr set` writes). Reparent with `wsync mv`. One owner controls shared Studio playtest/eval/capture/session lifecycle; parallel agents should work on independent files and coordinate any live mutations.");
+	doc.block("Studio MCP during play: target Edit for durable changes, Server or Client for temporary tests. Keep Studio unminimized for background capture. See wsync.md section 1b for plugin reload, permissions and place operations.");
 	doc.block("When handing off or shortening context, retain canonical project path, binary/schema identity, target paths, completed work, unresolved errors/operation IDs, Studio lifecycle owner and next check. Keep detailed logs and command reference on disk; fetch only relevant sections.");
 	doc.block("## Reference and freshness");
 	doc.block(format!("Generated for WSync {} (protocol {}). Registry schema {} / {}. Use [wsync.md](wsync.md) for the full project mappings, sync conventions and reference; do not load it all unless needed.", bounded(&input.env.cli_version, 80), input.env.protocol_version, input.registry.schema_version, input.registry.fingerprint));

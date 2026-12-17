@@ -7,7 +7,7 @@
 -- API:
 --
 --   * candidate ordering  — the Settings `Host:Port` override first, then
---                           `127.0.0.1:7978-7990` (deduplicated); with
+--                           `localhost:7978-7990` (deduplicated); with
 --                           `AutoDiscover = false` the Settings candidate is
 --                           the whole list (pure manual mode)
 --   * matching            — strict-GameId ranking of `/hello` responses
@@ -31,6 +31,29 @@
 -- `luau` binary for behavior tests (the Broker/WriteRules pattern).
 
 local Policy = {}
+
+-- Report one actionable failure per scan. Never echo server bodies, URLs or
+-- request errors, which can contain credentials. Closed ports are expected.
+function Policy.probeIssue(err: any): string?
+	if type(err) ~= "table" then
+		return nil
+	end
+
+	local text = string.lower(tostring(err.message))
+	if err.statusCode then
+		return `WSync discovery received HTTP {err.statusCode}. Check the configured host and port.`
+	elseif string.find(text, "permission") or string.find(text, "blocked") or string.find(text, "denied")
+		or string.find(text, "not allowed") or string.find(text, "private ip") or string.find(text, "disabled")
+	then
+		return "Studio blocked a discovery request. Check WSync plugin HTTP permissions and use localhost for local connections."
+	elseif err.kind == "DnsResolve" then
+		return "Discovery could not resolve the host. Check the WSync host setting."
+	elseif err.kind == "Timedout" then
+		return "Discovery timed out. Check the WSync app and configured port."
+	end
+
+	return nil
+end
 
 -- Studio (Dec 2026) refuses plugin requests to 127.0.0.1 as a private IP
 -- but still allows the `localhost` name, which resolves to the same IPv4
@@ -69,8 +92,7 @@ export type HelloClaim = {
 	[string]: any,
 }
 
---- Hosts the local discovery range already covers — used to deduplicate the
---- Settings candidate against the `127.0.0.1` port scan.
+--- Loopback aliases may have different Studio HTTP permissions.
 function Policy.isLoopback(host: string): boolean
 	local hostname = string.lower(host)
 
@@ -95,7 +117,7 @@ function Policy.candidates(settings: Settings): { Candidate }
 		return list
 	end
 
-	local coveredPort = if Policy.isLoopback(settings.host) then settings.port else nil
+	local coveredPort = if string.lower(settings.host) == Policy.LOCAL_HOST and not settings.https then settings.port else nil
 
 	for port = Policy.PORT_MIN, Policy.PORT_MAX do
 		if port ~= coveredPort then
@@ -337,7 +359,7 @@ function Policy.step(state: State, event: Event): (State, Effect?)
 			end
 		elseif kind == "scan-none-no-broker" then
 			if state.name == "scanning" then
-				return make("no-broker", state.generation), nil
+				return make("no-broker", state.generation, { message = event.message }), nil
 			end
 		elseif kind == "create-ok" then
 			if state.name == "creating" then
@@ -503,7 +525,7 @@ function Policy.describe(state: State, env: Env): Descriptor
 		}
 	elseif name == "no-broker" then
 		return {
-			status = "No WSync daemon for this place. Open the WSync desktop app "
+			status = state.message or "No WSync daemon for this place. Open the WSync desktop app "
 				.. "and choose a Projects folder (Settings) to enable project creation.",
 			dot = "red" :: Dot,
 			action = "Retry",

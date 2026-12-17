@@ -3,7 +3,7 @@
 --
 -- Discovery is the connection flow (user-ruled Ro-Sync model): `scan` probes
 -- an ordered candidate list — the Settings `Host:Port` override first, then
--- `127.0.0.1:7978-7990` (deduplicated) — with `GET /hello` and matches the
+-- `localhost:7978-7990` (deduplicated) — with `GET /hello` and matches the
 -- responses against the open place:
 --
 --   * published place  — only daemons whose `gameId` equals `game.GameId`
@@ -19,7 +19,7 @@
 -- GameId/PlaceIds prompt behavior.
 --
 -- Create Project (pinned): when the scan finds no matching daemon, App
--- probes `127.0.0.1:7968-7971` for the desktop broker (`findBroker`). A
+-- probes `localhost:7968-7971` for the desktop broker (`findBroker`). A
 -- broker hello (`{broker: true, projectInit: true}`) surfaces the explicit
 -- Create Project flow — never automatic. For a NEW game it is the two-step
 -- confirm; when the hello's `games` list already names this GameId
@@ -82,7 +82,7 @@ end
 --- Probe the candidate list for a daemon matching the open place. Resolves a
 --- `Match` or nil; never rejects. `shouldContinue` aborts the scan early
 --- (e.g. on cancel).
-function Discovery.scan(shouldContinue: (() -> boolean)?): Promise.TypedPromise<Match?>
+function Discovery.scan(shouldContinue: (() -> boolean)?, onError: ((any) -> ())?): Promise.TypedPromise<Match?>
 	local function continuing(): boolean
 		return not shouldContinue or shouldContinue()
 	end
@@ -101,7 +101,7 @@ function Discovery.scan(shouldContinue: (() -> boolean)?): Promise.TypedPromise<
 				return resolve(nil)
 			end
 
-			local hello = Transport.hello(candidate.host, candidate.port, candidate.https):expect()
+			local hello = Transport.hello(candidate.host, candidate.port, candidate.https, onError):expect()
 
 			if not hello then
 				continue
@@ -162,7 +162,7 @@ end
 --- Probe the broker port range. Resolves a `BrokerMatch` when a hello
 --- answers `{broker: true, projectInit: true}`, nil otherwise; never
 --- rejects.
-function Discovery.findBroker(shouldContinue: (() -> boolean)?)
+function Discovery.findBroker(shouldContinue: (() -> boolean)?, onError: ((any) -> ())?)
 	local function continuing(): boolean
 		return not shouldContinue or shouldContinue()
 	end
@@ -181,7 +181,10 @@ function Discovery.findBroker(shouldContinue: (() -> boolean)?)
 
 					return if ok then decoded else nil
 				end)
-				:catch(function()
+				:catch(function(err)
+					if onError then
+						onError(err)
+					end
 					return nil
 				end)
 				:expect()

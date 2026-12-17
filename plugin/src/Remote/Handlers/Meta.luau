@@ -122,6 +122,7 @@ function Meta.ops.version(_args: Args, ctx: Context)
 
 	return {
 		pluginVersion = ctx.pluginVersion,
+		pluginBuild = require(WSync.BuildId),
 		protocol = ctx.protocol,
 		studioVersion = studioVersion,
 	}

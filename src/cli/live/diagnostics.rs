@@ -114,6 +114,9 @@ impl Version {
 				},
 				"plugin": {
 					"connected": plugin.ok,
+					"build": plugin_value.get("pluginBuild"),
+					"expectedBuild": plugin_build(&plugin_value).0,
+					"matchesCli": plugin_build(&plugin_value).1,
 					"version": plugin_value.get("pluginVersion"),
 					"protocol": plugin_protocol,
 					"studioVersion": plugin_value.get("studioVersion"),
@@ -135,6 +138,7 @@ impl Version {
 		);
 
 		if plugin.ok {
+			println!("Build   {}", plugin_build_label(&plugin_value));
 			println!(
 				"Plugin  {} (protocol {}, Studio {})",
 				plugin_value
@@ -312,7 +316,7 @@ impl Status {
 
 		match &plugin {
 			Some(envelope) if envelope.ok => println!(
-				"Plugin    connected (v{}, Studio {})",
+				"Plugin    connected (v{}, Studio {})\nBuild     {}",
 				envelope
 					.value
 					.get("pluginVersion")
@@ -323,6 +327,7 @@ impl Status {
 					.get("studioVersion")
 					.and_then(Value::as_str)
 					.unwrap_or("unknown"),
+				plugin_build_label(&envelope.value),
 			),
 			Some(envelope) => println!("Plugin    not connected ({})", envelope.error_message()),
 			None => println!("Plugin    unknown (no daemon to ask)"),
@@ -384,11 +389,50 @@ fn outbound_pending(client: &Client) -> Option<Value> {
 	endpoint.json.and_then(|json| json.get("pending").cloned())
 }
 
+// Compare the running Studio plugin with this CLI's source tree. A different
+// build may be newer, so never suggest overwriting it automatically.
+fn plugin_build_label(value: &Value) -> String {
+	let (expected, matches) = plugin_build(value);
+	let id = value["pluginBuild"].as_str().unwrap_or("unknown");
+	match matches {
+		Some(true) => format!("{id} (matches CLI)"),
+		Some(false) => {
+			format!("{id} differs from CLI {expected}. Check the installed plugin and reopen Studio after updating.")
+		}
+		None => "unknown (plugin does not report a build ID)".to_string(),
+	}
+}
+
+fn plugin_build(value: &Value) -> (&'static str, Option<bool>) {
+	let expected = include_str!("../../../plugin/src/BuildId.luau")
+		.split('"')
+		.nth(1)
+		.expect("generated plugin source id");
+	(
+		expected,
+		value
+			.get("pluginBuild")
+			.and_then(Value::as_str)
+			.map(|id| id == expected),
+	)
+}
+
+#[test]
+fn distinguishes_plugin_builds_even_at_the_same_version() {
+	let (expected, legacy) = plugin_build(&json!({"pluginVersion": "0.1.0"}));
+	assert_eq!(legacy, None);
+	assert_eq!(plugin_build(&json!({"pluginBuild": expected})).1, Some(true));
+	assert_eq!(plugin_build(&json!({"pluginBuild": "other"})).1, Some(false));
+}
+
 fn plugin_json(plugin: Option<&Envelope>) -> Value {
 	match plugin {
 		None => json!({ "connected": false, "reason": "no daemon to ask" }),
 		Some(envelope) if envelope.ok => json!({
 			"connected": true,
+			"build": envelope.value.get("pluginBuild"),
+			"expectedBuild": plugin_build(&envelope.value).0,
+			"matchesCli": plugin_build(&envelope.value).1,
 			"version": envelope.value.get("pluginVersion"),
 			"protocol": envelope.value.get("protocol"),
 			"studioVersion": envelope.value.get("studioVersion"),
@@ -615,6 +659,15 @@ impl Doctor {
 							.unwrap_or("unknown")
 					),
 				));
+
+				if plugin_build(&envelope.value).1 == Some(false) {
+					checks.push(Check::warn(
+						"plugin-build",
+						"Plugin build",
+						plugin_build_label(&envelope.value),
+						"Verify the plugin and CLI came from the intended build.",
+					));
+				}
 
 				let plugin_protocol = envelope.value.get("protocol").and_then(Value::as_u64);
 

@@ -255,7 +255,7 @@ fn status_raw_reports_project_daemon_and_plugin() {
 		"status-plugin",
 		table_responder(vec![(
 			"version",
-			json!({ "pluginVersion": "9.9.9", "protocol": 1, "studioVersion": "0.600" }),
+			json!({ "pluginVersion": "9.9.9", "pluginBuild": "another-build", "protocol": 1, "studioVersion": "0.600" }),
 		)]),
 	);
 
@@ -282,6 +282,9 @@ fn status_raw_reports_project_daemon_and_plugin() {
 	assert_eq!(value["daemon"]["portSource"], "--port");
 	assert_eq!(value["plugin"]["connected"], true);
 	assert_eq!(value["plugin"]["version"], "9.9.9");
+	assert_eq!(value["plugin"]["build"], "another-build");
+	assert_eq!(value["plugin"]["matchesCli"], false);
+	assert!(value["plugin"]["expectedBuild"].is_string());
 	// The daemon reports its audit-log location through `/hello.writesLog`,
 	// so `status` no longer has to guess: the surface is daemon-sourced
 	assert_eq!(value["writeLog"]["pending"], false);
