@@ -22,6 +22,21 @@ end
 
 local ENV = { placeName = "BloxStrike Dev", autoDiscover = true, host = "localhost", port = 7978 }
 
+do
+	local list = Policy.candidates({ host = "127.0.0.1", port = Policy.PORT_MIN, autoDiscover = true })
+	expect(list[1].host == "127.0.0.1" and list[2].host == "localhost", "blocked IP still gets hostname fallback")
+	expect(Policy.probeIssue({ kind = "ConnectFail" }) == nil, "ordinary closed ports are silent")
+	local issue = Policy.probeIssue({ message = "Permission denied: SECRET" })
+	expect(issue ~= nil and not string.find(issue, "SECRET"), "permission hint omits raw error")
+	local http = Policy.probeIssue({ statusCode = 403, message = "SECRET" })
+	expect(http ~= nil and string.find(http, "403") ~= nil and not string.find(http, "SECRET"), "HTTP status only")
+	local scanning = Policy.step(Policy.initialState(), { kind = "start" })
+	local failed = Policy.step(scanning, { kind = "scan-none-no-broker", generation = scanning.generation, message = issue })
+	expect(Policy.describe(failed, ENV).status == issue, "failure reaches retry card")
+	local retry = Policy.step(failed, { kind = "retry" })
+	expect(retry.message == nil, "retry clears old diagnostic")
+end
+
 local function found(state, rojo: boolean)
 	return Policy.step(state, {
 		kind = "scan-found",

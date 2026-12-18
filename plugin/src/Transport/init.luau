@@ -72,7 +72,7 @@ local Transport = {}
 --- Probe `GET /hello` (JSON, Design §5.2). Resolves the decoded hello, or
 --- nil when the address does not answer with a wsync/1 identity (including
 --- connection failures — the caller decides how to proceed).
-function Transport.hello(host: string, port: number, https: boolean?): Promise.TypedPromise<Types.DaemonHello?>
+function Transport.hello(host: string, port: number, https: boolean?, onError: ((any) -> ())?): Promise.TypedPromise<Types.DaemonHello?>
 	local protocol = https and "https" or "http"
 	local url = `{protocol}://{host}:{port}/hello`
 
@@ -88,7 +88,11 @@ function Transport.hello(host: string, port: number, https: boolean?): Promise.T
 
 			return nil
 		end)
-		:catch(function()
+		:catch(function(err)
+			if onError then
+				onError(err)
+			end
+
 			-- 404 (pre-wsync/1 daemon), connection refused, non-JSON body...
 			return nil
 		end)

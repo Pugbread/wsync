@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
   "artifact": "WSync.rbxm",
-  "sha256": "d5f0b22d504f5a5e9ac410ae506d07f618608a3c52bba60c0e3ca9703f13dfc7",
+  "sha256": "163c8e831c68e4c328c84bdec192a705e7235b760e736e68393a157ef467d4d5",
+  "sourceId": "bf15e29f4672b994",
   "pluginVersion": "0.1.0",
   "protocolVersion": 1,
-  "builtAt": "2026-12-16T10:45:50.949Z",
-  "buildCommit": "215719d06f12",
+  "builtAt": "2026-12-17T10:30:39.839Z",
+  "buildCommit": "a7a91283bed5",
   "buildDirty": false
 }

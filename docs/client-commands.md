@@ -2,7 +2,7 @@
 
 # wsync command reference
 
-68 commands in 15 categories. Every entry is generated from one JSON file
+69 commands in 15 categories. Every entry is generated from one JSON file
 under `docs/commands/`; edit the JSON and re-run `node scripts/build-command-docs.mjs`.
 
 `wsync commands [name] [--compact]` serves this same registry from the binary, and the desktop
@@ -18,7 +18,7 @@ Docs view renders it from `docs/client-commands.generated.json`.
 - [Path tools](#path-tools) (3) — `path`, `meta`, `where`
 - [Live diagnostics](#live-diagnostics) (10) — `lint`, `tail`, `watch`, `logs`, `status`, `doctor`, `ping`, `version`, `wait-synced`, `verify`
 - [Open Cloud](#open-cloud) (2) — `upload`, `monetization`
-- [Studio control](#studio-control) (5) — `open`, `transmit`, `exec`, `studio`, `debug`
+- [Studio control](#studio-control) (6) — `open`, `transmit`, `exec`, `studio`, `mcp`, `debug`
 - [Maintenance](#maintenance) (1) — `repair`
 - [Project docs](#project-docs) (1) — `refresh`
 - [Live writes](#live-writes) (11) — `set`, `new`, `rm`, `mv`, `attr`, `tag`, `call`, `select`, `eval`, `undo`, `redo`
@@ -1416,6 +1416,43 @@ wsync studio --check
 - With no path it launches Studio without a place file; a path opens that file.
 - --check means launch only when Studio is not already running. When Studio is running it reports that fact and exits successfully; when Studio is absent it launches Studio. This is not a read-only process-status query.
 - Launching returns before the place has finished loading. The plugin performs its own connection handshake afterwards.
+
+---
+
+### `wsync mcp`
+
+Calls Roblox StudioMCP for place management, plugin reload, background playtests, captures, targeted Luau and permission requests.
+
+**Usage**
+
+```sh
+wsync mcp [--studio-id <id>] [--project <path>] [--place-id <id>] [--request <key> --reason <text>] <action>
+```
+
+**Examples**
+
+```sh
+wsync mcp studios
+wsync mcp --project . state
+wsync mcp --studio-id <id> places
+wsync mcp --studio-id <id> open --id 123 --universe 456
+wsync mcp --place-id 123 play
+wsync mcp --place-id 123 eval --model server ./probe.luau
+wsync mcp --place-id 123 capture --model client ./frame.jpg
+wsync mcp --place-id 123 stop
+wsync mcp --place-id 123 save
+wsync mcp --place-id 123 reload
+wsync mcp --place-id 123 close
+wsync mcp --place-id 123 permissions
+```
+
+**Notes**
+
+- Uses the StudioMCP executable bundled with Roblox Studio on macOS or StudioMCP on PATH. Set WSYNC_STUDIO_MCP to override. Output is JSON. No WSync daemon is required.
+- Select exactly one window. A project matches registered place IDs. Use --studio-id for local files or the Start Page. Run places and open from the Start Page. Open also accepts --file. Only close a place when authorized. Studio may prompt for unsaved changes. Recheck studios after opening or closing. Save only when authorized, after play stops. Saving never publishes.
+- Coordinate play and stop with other agents. Keep Studio open and unminimized. Use state to check available models. Eval requires an explicit model: edit persists, server and client affect only the test. Capture supports edit and client and refuses existing files.
+- Reload starts debugging user_WSync.rbxm or reruns the current in-memory copy. Only use reload --discard-working-copy to replace unsaved plugin edits with the installed file when authorized. Inspect returned warnings and errors.
+- Reload and cloud save check their required permission. For additional capabilities, repeat --request with keys from permissions and supply --reason. Only missing keys are requested. Approval needs an interactive terminal or the native MCP client's request_permission_change. Do not retry a declined request or replay an uncertain write.
 
 ---
 

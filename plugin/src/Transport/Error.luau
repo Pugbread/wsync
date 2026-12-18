@@ -5,6 +5,7 @@ local Util = require(WSync.Util)
 export type Error = {
 	message: string,
 	kind: string,
+	statusCode: number?,
 }
 
 local Error = {
@@ -46,7 +47,9 @@ end
 
 function Error.fromResponse(response: { [string]: any }): Error
 	local message = response.Body ~= "" and response.Body or response.StatusMessage
-	return Error.__new(Util.interpolate(Error.Unknown.message, message), "Unknown")
+	local err = Error.__new(Util.interpolate(Error.Unknown.message, message), "Unknown")
+	err.statusCode = response.StatusCode
+	return err
 end
 
 function Error.fromMessage(message: string): Error

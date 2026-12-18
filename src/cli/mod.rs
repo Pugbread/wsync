@@ -21,6 +21,7 @@ mod init;
 mod install;
 mod lint;
 mod live;
+mod mcp;
 mod monetization;
 mod plan;
 mod plugin;
@@ -179,6 +180,7 @@ impl Cli {
 			Commands::Build(command) => command.main(),
 			Commands::Sourcemap(command) => command.main(),
 			Commands::Stop(command) => command.main(),
+			Commands::Mcp(command) => command.main(),
 			Commands::Studio(command) => command.main(),
 			Commands::Debug(command) => command.main(),
 			Commands::Exec(command) => command.main(),
@@ -280,6 +282,7 @@ pub enum Commands {
 	Sourcemap(sourcemap::Sourcemap),
 	Stop(stop::Stop),
 	Studio(studio::Studio),
+	Mcp(mcp::Mcp),
 	Debug(debug::Debug),
 	Exec(exec::Exec),
 	Update(update::Update),
