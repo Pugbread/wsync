@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::{
 	constants::WHERE_MATCH_LIMIT,
 	core::{
-		conflict::content::{instance_path, relative_path},
+		conflict::content::{instance_path, relative_path, workspace_relative},
 		meta::{SourceEntry, SourceKind},
 		tree::Tree,
 		Core,
@@ -133,14 +133,7 @@ fn source_paths(tree: &Tree, id: Ref, workspace_dir: &Path) -> Vec<String> {
 
 	entries
 		.iter()
-		.map(|entry| {
-			let path = entry.path();
-
-			path.strip_prefix(workspace_dir)
-				.unwrap_or(path)
-				.to_string_lossy()
-				.into_owned()
-		})
+		.map(|entry| workspace_relative(entry.path(), workspace_dir))
 		.collect()
 }
 

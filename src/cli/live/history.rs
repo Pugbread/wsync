@@ -23,7 +23,7 @@ pub struct Undo {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -40,7 +40,7 @@ pub struct Redo {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

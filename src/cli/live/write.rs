@@ -77,7 +77,7 @@ pub struct Set {
 	force_parent: bool,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -482,7 +482,7 @@ pub struct New {
 	props: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -572,7 +572,7 @@ pub struct Rm {
 	path: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -619,7 +619,7 @@ pub struct Mv {
 	force: bool,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -733,7 +733,7 @@ struct AttrSet {
 	value: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -756,7 +756,7 @@ struct AttrRm {
 	name: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -775,7 +775,7 @@ struct AttrLs {
 	path: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -919,7 +919,7 @@ struct TagAdd {
 	tag: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -942,7 +942,7 @@ struct TagRm {
 	tag: String,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -1043,7 +1043,7 @@ pub struct Call {
 	args: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -1108,7 +1108,7 @@ pub struct Eval {
 	drafts: bool,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

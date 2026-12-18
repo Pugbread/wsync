@@ -104,7 +104,7 @@ struct RepairTree {
 	depth: u32,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -395,7 +395,7 @@ struct RepairSourcemap {
 	output: Option<PathBuf>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

@@ -72,9 +72,11 @@ const MODULES = {
 	Read: "Core/Processor/Read.luau",
 	Write: "Core/Processor/Write.luau",
 	Watcher: "Watcher.luau",
+	SourceWatch: "Core/SourceWatch.luau",
 	Divergence: "Core/Divergence/init.luau",
 	DivergenceProtocol: "Core/Divergence/Protocol.luau",
 	DraftRequire: "Remote/DraftRequire.luau",
+	Policy: "Discovery/Policy.luau",
 };
 
 const SPEC = {

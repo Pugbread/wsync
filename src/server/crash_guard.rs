@@ -26,7 +26,7 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{constants::BACKUPS_DIR, lock};
+use crate::lock;
 
 /// How long a daemon must survive a committed connect before the marker is
 /// cleared
@@ -74,8 +74,8 @@ pub struct CrashGuard {
 impl CrashGuard {
 	/// Reads what the previous daemon left behind. A leftover marker means it
 	/// died applying a connect: this boot starts in safe mode
-	pub fn load(workspace_dir: &Path, boot_id: &str) -> Self {
-		let backups_dir = workspace_dir.join(BACKUPS_DIR);
+	pub fn load(state_dir: &Path, boot_id: &str) -> Self {
+		let backups_dir = state_dir.to_owned();
 		let marker_path = backups_dir.join(MARKER_FILE);
 
 		let safe_mode = fs::read_to_string(&marker_path)

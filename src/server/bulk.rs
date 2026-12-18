@@ -43,9 +43,8 @@ use std::{
 
 use crate::{
 	constants::{
-		BACKUPS_DIR, BACKUP_COMPLETE_MARKER, BACKUP_KEEP_COUNT, BACKUP_KEEP_DAYS, BULK_OP_TIMEOUT_MS,
-		BULK_ROOT_MAX_BYTES, BULK_SCRIPT_MAX_BYTES, BULK_TRANSFER_MAX_BYTES, REQUEST_DEFAULT_TIMEOUT_MS,
-		SOURCE_READ_CHUNK_BYTES,
+		BACKUP_COMPLETE_MARKER, BACKUP_KEEP_COUNT, BACKUP_KEEP_DAYS, BULK_OP_TIMEOUT_MS, BULK_ROOT_MAX_BYTES,
+		BULK_SCRIPT_MAX_BYTES, BULK_TRANSFER_MAX_BYTES, REQUEST_DEFAULT_TIMEOUT_MS, SOURCE_READ_CHUNK_BYTES,
 	},
 	core::{
 		changes::Changes,
@@ -612,6 +611,40 @@ async fn pull_sources(
 		sources.extend(result?);
 	}
 	Ok(sources)
+}
+
+/// Pulls the sources of the `wanted` scripts (by ref) under one served root,
+/// through the same batched, verified pipeline as a full pull
+pub async fn pull_root_sources(
+	state: &AppState,
+	root_name: &str,
+	wanted: &HashSet<String>,
+) -> Result<HashMap<String, Vec<u8>>, String> {
+	let root = resolve_root(state, root_name)?.id;
+
+	let value = plugin_request(
+		state,
+		"read_subtree",
+		json!({ "ref": util::format_ref(root) }),
+		BULK_OP_TIMEOUT_MS,
+	)
+	.await
+	.map_err(|err| format!("read_subtree for {root_name} failed: {err}"))?;
+
+	let (_, claims) = parse_read_subtree(&value)?;
+	let mut selected = HashMap::new();
+
+	for (reference, claim) in claims.into_iter().filter(|(reference, _)| wanted.contains(reference)) {
+		if claim.bytes > BULK_SCRIPT_MAX_BYTES {
+			return Err(format!(
+				"script {reference} is over the {BULK_SCRIPT_MAX_BYTES}-byte bound"
+			));
+		}
+
+		selected.insert(reference, claim);
+	}
+
+	pull_sources(state, &value, &selected).await
 }
 
 /// Converts a pulled node into a core snapshot, attaching verified script
@@ -1235,8 +1268,7 @@ pub async fn apply_roots(
 		return Ok(Vec::new());
 	}
 
-	let workspace_dir = state.core.project().workspace_dir.clone();
-	let backups_root = workspace_dir.join(BACKUPS_DIR);
+	let backups_root = state.core.project().state_dir();
 
 	prune_backups(&backups_root);
 

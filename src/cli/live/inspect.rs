@@ -41,7 +41,7 @@ pub struct Get {
 	prop: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -132,7 +132,7 @@ pub struct Ls {
 	path: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -196,7 +196,7 @@ pub struct Tree {
 	depth: u32,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -308,7 +308,7 @@ pub struct Props {
 	path: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -361,7 +361,7 @@ pub struct Services {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

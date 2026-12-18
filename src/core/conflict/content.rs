@@ -160,6 +160,19 @@ pub fn instance_path(tree: &Tree, id: Ref) -> String {
 	names.join("/")
 }
 
+/// `path` relative to the workspace, always with `/`: the form the backlog, the
+/// wire and the CLI use on every platform. Paths outside stay as they are
+pub fn workspace_relative(path: &Path, workspace_dir: &Path) -> String {
+	match path.strip_prefix(workspace_dir) {
+		Ok(relative) => relative
+			.components()
+			.map(|component| component.as_os_str().to_string_lossy())
+			.collect::<Vec<_>>()
+			.join("/"),
+		Err(_) => path.to_string_lossy().into_owned(),
+	}
+}
+
 /// Repo-relative backing file for `id`, preferring the source file over
 /// folder/data entries
 pub fn relative_path(tree: &Tree, id: Ref, workspace_dir: &Path) -> Option<String> {
@@ -168,14 +181,9 @@ pub fn relative_path(tree: &Tree, id: Ref, workspace_dir: &Path) -> Option<Strin
 	let mut entries = meta.source.relevant().clone();
 	entries.sort_by_key(SourceEntry::index);
 
-	entries.first().map(|entry| {
-		let path = entry.path();
-
-		path.strip_prefix(workspace_dir)
-			.unwrap_or(path)
-			.to_string_lossy()
-			.into_owned()
-	})
+	entries
+		.first()
+		.map(|entry| workspace_relative(entry.path(), workspace_dir))
 }
 
 /// Captures one instance (no children) from the tree
@@ -238,6 +246,19 @@ mod tests {
 	use super::*;
 	use rbx_dom_weak::ustr;
 	use sha2::{Digest, Sha256};
+
+	/// On Windows the native separator is `\\`, which the backlog refuses
+	#[test]
+	fn workspace_paths_use_forward_slashes_and_are_safe_for_the_backlog() {
+		let workspace = Path::new("workspace").join("game");
+		let file = workspace.join("src").join("ReplicatedStorage").join("Config.luau");
+
+		let relative = workspace_relative(&file, &workspace);
+
+		assert_eq!(relative, "src/ReplicatedStorage/Config.luau");
+		assert!(crate::server::backlog::safe_rel_path(&relative));
+		assert_eq!(workspace.join(&relative), file);
+	}
 
 	#[test]
 	fn persisted_hash_matches_the_previous_json_and_separator_encoding() {

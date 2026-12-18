@@ -4451,6 +4451,7 @@ dependencies = [
  "directories",
  "documented",
  "env_logger",
+ "file-id",
  "futures-util",
  "glob",
  "globenv",

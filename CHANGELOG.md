@@ -35,7 +35,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   own: AutoConnect/AutoReconnect stop at "[ROJO IDENTIFIED]" with a Connect
   button, and only a click connects (the Connected page keeps the tag)
 
+### Fixed
+
+- Windows: the first connect of an additional place failed with "has no file in
+  the project", and the disk side of a conflict was replaced without going to
+  the backlog. Workspace-relative paths now use `/` on every platform
+- Windows and Linux: when one place's connect replaced a shared root, the
+  daemons of the game's other places kept watching the folder that was moved
+  away and missed every later edit until they were restarted
+
 ### Changed
+
+- Opening a place in Studio starts its project's daemon and connects by itself
+  while the desktop app is running. New games and places no project lists still
+  ask first
+- A project that lists `placeIds` only syncs with those places on code scope.
+  Opening another place of the same game used to connect to whichever daemon
+  served the game, without a prompt, and Studio-first then replaced the
+  project's scripts with that place's
+- A Studio that was closed without saving no longer undoes synced work. The
+  sync base remembers the states each path had before (7 days); Studio back at
+  one of them is behind, so disk wins instead of "only Studio moved". The
+  flip side: reverting a script to a recent older version in Studio while WSync
+  is disconnected is read the same way
+- A folder deleted on disk no longer takes the models inside it out of Studio:
+  its scripts and folders go, Studio-only content stays (code scope)
 
 - **A connect is three-way now.** The daemon keeps a sync base — for every
   instance path, the class and the SHA-256 of the normalized script source
@@ -84,6 +108,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   instead of re-flagging the connect-time disk review on every reconnect
 
 ### Added
+
+- `playtest start` and `playtest run` check that Studio holds the code on disk
+  (and only one copy of it) before they start, and list what differs instead of
+  testing something else. `--skip-sync-check` starts anyway
+- `--queue <seconds>` on `playtest start` and `run` waits for a running test, and
+  `playtest stop` no longer stops another session's test unless it names the job
+- `version` and `status` show the commit each build came from and warn when the
+  CLI and the daemon differ; `wsync version --check` lists the commits on the
+  remote this build lacks
+- `wsync lint <file>...` without `--path`, `--json` as another name for `--raw`
+  everywhere, and `playtest exec --timeout` above the 60 second cap uses the cap
+- Multi-place games: `wsync place add <place-id> --name <name>` gives another
+  place of the game its own project file, sharing the code folders with the
+  main place and keeping its own `Workspace` and `Lighting`. A fix on disk
+  reaches every open place at once and closed ones when they next connect.
+  Joining writes nothing to the shared code, and saves the place's own versions
+  of the scripts it replaces. `wsync place` lists the places and what each has
+  not received yet, and the desktop app serves the project file of the place
+  that asks
 
 - `wsync doctor` works offline: without a daemon it still loads the project
   and scans every mapped directory for disk hazards — ambiguous init files,
@@ -203,6 +246,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `lint` lost the services the code lives in on large maps: the plugin caps one
+  answer and walked Workspace first. Each service is now read on its own when the
+  whole tree does not fit
+- The build commit in a binary built from a git worktree, or after a commit on
+  the same branch, could be an older one
 - A disk edit made while WSync was writing a Studio change to disk (or
   applying a connect), or within 300 ms after, was silently dropped as the
   write's echo. Events in that window are now held and delivered once it

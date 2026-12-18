@@ -40,7 +40,7 @@ use crate::{
 		WAIT_SYNCED_DEFAULT_TIMEOUT_MS, WAIT_SYNCED_MAX_TIMEOUT_MS,
 	},
 	core::{
-		conflict::content::{instance_path, relative_path},
+		conflict::content::{instance_path, relative_path, workspace_relative},
 		hazards, Core,
 	},
 	project::Project,
@@ -368,12 +368,7 @@ fn disk_hazards(core: &Core) -> Value {
 	};
 
 	let report = hazards::scan(&project);
-	let relative = |path: &PathBuf| {
-		path.strip_prefix(&workspace_dir)
-			.unwrap_or(path)
-			.to_string_lossy()
-			.into_owned()
-	};
+	let relative = |path: &PathBuf| workspace_relative(path, &workspace_dir);
 
 	let findings: Vec<Value> = report
 		.hazards

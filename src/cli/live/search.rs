@@ -68,7 +68,7 @@ pub struct Query {
 	format: Format,
 
 	/// Print JSON (alias for --format json)
-	#[arg(long, conflicts_with = "format")]
+	#[arg(long, alias = "json", conflicts_with = "format")]
 	raw: bool,
 }
 
@@ -139,7 +139,7 @@ pub struct Find {
 	under: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -184,7 +184,7 @@ pub struct FindAttr {
 	under: Option<String>,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

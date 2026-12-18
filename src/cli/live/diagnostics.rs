@@ -9,11 +9,15 @@
 //! something may be broken, so they always answer and `status` always exits
 //! zero.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use colored::Colorize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Instant};
+use std::{
+	path::{Path as FilePath, PathBuf},
+	process::Command,
+	time::Instant,
+};
 
 use crate::{
 	cli::client::{human_value, print_json, Client, Envelope, Hello, Target, Targeting},
@@ -24,11 +28,87 @@ use crate::{
 	wsync_info, wsync_warn,
 };
 
-/// The CLI's own build identity. Design §10.5 asks `version` to report the
-/// build commit and dirty state as well; this build records neither (nothing
-/// stamps them into the binary), so they are reported as `null` rather than
-/// guessed
+/// The CLI's own build identity, stamped by `build.rs` (Design §10.5)
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+const CLI_COMMIT: &str = env!("WSYNC_BUILD_COMMIT");
+const CLI_DIRTY: bool = matches!(env!("WSYNC_BUILD_DIRTY").as_bytes(), b"true");
+
+/// `4e68ad8c1f02`, `4e68ad8c1f02 + local changes` or `unknown build`
+fn build_label(commit: &str, dirty: bool) -> String {
+	match (commit, dirty) {
+		("" | "unknown", _) => "unknown build".to_owned(),
+		(commit, false) => commit.to_owned(),
+		(commit, true) => format!("{commit} + local changes"),
+	}
+}
+
+/// Two builds that are known and not the same one. Every build so far calls
+/// itself 0.1.0, so the version number alone never shows it
+fn builds_differ(hello: &Hello) -> bool {
+	!matches!(hello.commit.as_str(), "" | "unknown") && CLI_COMMIT != "unknown" && hello.commit != CLI_COMMIT
+}
+
+/// How far the checkout this binary was built from is behind its remote
+fn check_updates(raw: bool) -> Result<()> {
+	let source = FilePath::new(env!("CARGO_MANIFEST_DIR"));
+
+	let git = |args: &[&str]| -> Result<String> {
+		let output = Command::new("git")
+			.arg("-C")
+			.arg(source)
+			.args(args)
+			.output()
+			.context("could not run git")?;
+
+		if !output.status.success() {
+			bail!("{}", String::from_utf8_lossy(&output.stderr).trim().to_owned());
+		}
+
+		Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+	};
+
+	if !source.join(".git").exists() {
+		bail!(
+			"this build came from {}, which is not a git checkout on this machine",
+			source.display()
+		);
+	}
+
+	git(&["fetch", "--quiet", "origin", "main"]).context("could not ask the remote for newer commits")?;
+
+	let range = format!("{CLI_COMMIT}..FETCH_HEAD");
+	let missing: Vec<String> = git(&["log", "--format=%h %cs %s", &range])
+		.context("could not compare this build with the remote")?
+		.lines()
+		.map(str::to_owned)
+		.collect();
+
+	if raw {
+		print_json(&json!({
+			"ok": true,
+			"commit": CLI_COMMIT,
+			"dirty": CLI_DIRTY,
+			"source": source.display().to_string(),
+			"behind": missing.len(),
+			"missing": missing,
+		}));
+	} else if missing.is_empty() {
+		wsync_info!(
+			"Build {} has everything on the remote",
+			build_label(CLI_COMMIT, CLI_DIRTY)
+		);
+	} else {
+		wsync_warn!("This build is {} commit(s) behind the remote:", missing.len());
+
+		for commit in &missing {
+			println!("  {commit}");
+		}
+
+		println!("Update the checkout in {} and rebuild", source.display());
+	}
+
+	Ok(())
+}
 
 /// Round-trip a lightweight request to the Studio plugin and report latency
 #[derive(Parser)]
@@ -37,7 +117,7 @@ pub struct Ping {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -81,13 +161,22 @@ pub struct Version {
 	#[command(flatten)]
 	targeting: Targeting,
 
-	/// Print machine-readable JSON
+	/// Only check whether newer commits exist than this build has (needs the
+	/// checkout it was built from)
 	#[arg(long)]
+	check: bool,
+
+	/// Print machine-readable JSON
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
 impl Version {
 	pub fn main(self) -> Result<()> {
+		if self.check {
+			return check_updates(self.raw);
+		}
+
 		let client = Client::connect(&self.targeting)?;
 		let hello = client.hello.clone();
 
@@ -100,7 +189,7 @@ impl Version {
 		if self.raw {
 			print_json(&json!({
 				"ok": true,
-				"cli": { "version": CLI_VERSION, "protocol": PROTOCOL_VERSION, "commit": null, "dirty": null },
+				"cli": { "version": CLI_VERSION, "protocol": PROTOCOL_VERSION, "commit": CLI_COMMIT, "dirty": CLI_DIRTY },
 				"daemon": {
 					"name": hello.name,
 					"version": hello.version,
@@ -109,8 +198,8 @@ impl Version {
 					"pid": hello.pid,
 					"bootId": hello.boot_id,
 					"managedBy": hello.managed_by,
-					"commit": null,
-					"dirty": null,
+					"commit": hello.commit,
+					"dirty": hello.dirty,
 				},
 				"plugin": {
 					"connected": plugin.ok,
@@ -123,16 +212,28 @@ impl Version {
 					})),
 				},
 				"protocolMatch": protocol_match,
+				"buildMatch": !builds_differ(&hello),
 			}));
 
 			return Ok(());
 		}
 
-		println!("CLI     {CLI_VERSION} (protocol {PROTOCOL_VERSION}, commit unrecorded)");
 		println!(
-			"Daemon  {} (protocol {}, port {}, PID {}, commit unrecorded)",
-			hello.version, hello.protocol, hello.port, hello.pid
+			"CLI     {CLI_VERSION} (protocol {PROTOCOL_VERSION}, {})",
+			build_label(CLI_COMMIT, CLI_DIRTY)
 		);
+		println!(
+			"Daemon  {} (protocol {}, port {}, PID {}, {})",
+			hello.version,
+			hello.protocol,
+			hello.port,
+			hello.pid,
+			build_label(&hello.commit, hello.dirty)
+		);
+
+		if builds_differ(&hello) {
+			wsync_warn!("The CLI and the daemon are different builds — restart the daemon with this one");
+		}
 
 		if plugin.ok {
 			println!(
@@ -167,7 +268,7 @@ pub struct Status {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -270,6 +371,14 @@ impl Status {
 			),
 			None if target.project_exists => wsync_warn!("The project file exists but does not parse"),
 			None => wsync_warn!("No project file at this path — run `wsync init` first"),
+		}
+
+		if let Some(hello) = hello.as_ref().filter(|hello| running && builds_differ(hello)) {
+			wsync_warn!(
+				"The daemon is another build than this CLI ({} and {}) — restart it",
+				build_label(&hello.commit, hello.dirty),
+				build_label(CLI_COMMIT, CLI_DIRTY)
+			);
 		}
 
 		match (&hello, running) {
@@ -469,7 +578,7 @@ pub struct Doctor {
 	targeting: Targeting,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -777,7 +886,7 @@ pub struct Capabilities {
 	targeting: Targeting,
 
 	/// Print the complete correlated response envelope
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

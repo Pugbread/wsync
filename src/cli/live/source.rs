@@ -60,7 +60,7 @@ pub struct Source {
 	disk: bool,
 
 	/// Print machine-readable JSON
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

@@ -159,6 +159,12 @@ function Discovery.brokerKnowsGame(hello: { [string]: any }): boolean
 	return false
 end
 
+--- Whether a registered project lists the open place (the broker hello's
+--- `places`), so it can be served without asking. Absent on older apps.
+function Discovery.brokerListsPlace(hello: { [string]: any }): boolean
+	return game.PlaceId ~= 0 and type(hello.places) == "table" and table.find(hello.places, game.PlaceId) ~= nil
+end
+
 --- Probe the broker port range. Resolves a `BrokerMatch` when a hello
 --- answers `{broker: true, projectInit: true}`, nil otherwise; never
 --- rejects.
@@ -255,12 +261,12 @@ function Discovery.createProject(broker: BrokerMatch)
 			return reject("could not shape the project request from this place's metadata")
 		end
 
-		local responseOk, response = pcall(function()
-			return Http.postJson(`http://{broker.host}:{broker.port}/projects/init`, body):expect()
-		end)
+		local responseOk, response = Http.postJson(`http://{broker.host}:{broker.port}/projects/init`, body):await()
 
 		if not responseOk then
-			return reject("the WSync app stopped answering — is it still running?")
+			local refusal = if type(response) == "table" then (response :: any).refusal else nil
+
+			return reject(refusal or "the WSync app stopped answering — is it still running?")
 		end
 
 		local decodedOk, decoded = pcall(function()

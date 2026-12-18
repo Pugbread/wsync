@@ -1,5 +1,8 @@
 use crossbeam_channel::Receiver;
+use file_id::{get_file_id, FileId};
+use log::{debug, warn};
 use std::{
+	collections::HashMap,
 	fs,
 	io::{Error, Result},
 	path::{Path, PathBuf},
@@ -12,6 +15,8 @@ use crate::config::Config;
 pub struct StdBackend {
 	debouncer: Option<VfsDebouncer>,
 	watched_paths: Vec<PathBuf>,
+	/// Which directory each recursive watch was opened on (`renew_watches`)
+	watched_dirs: HashMap<PathBuf, FileId>,
 }
 
 impl StdBackend {
@@ -21,6 +26,7 @@ impl StdBackend {
 			// debouncer thread, release thread, or self-write history.
 			debouncer: watch.then(VfsDebouncer::new),
 			watched_paths: Vec::new(),
+			watched_dirs: HashMap::new(),
 		}
 	}
 
@@ -113,7 +119,16 @@ impl VfsBackend for StdBackend {
 			return Ok(());
 		}
 
+		// Read before the watch opens: a swap in between then looks like a
+		// replaced directory and is picked up, instead of going unnoticed
+		let dir = if recursive { get_file_id(path).ok() } else { None };
+
 		debouncer.watch(path, recursive)?;
+
+		if let Some(dir) = dir {
+			self.watched_dirs.insert(path.to_owned(), dir);
+		}
+
 		self.watched_paths.push(path.to_owned());
 
 		Ok(())
@@ -128,6 +143,7 @@ impl VfsBackend for StdBackend {
 			let unwatch = p.starts_with(path);
 
 			if unwatch {
+				self.watched_dirs.remove(p);
 				debouncer.unwatch(p).ok();
 			}
 
@@ -135,6 +151,45 @@ impl VfsBackend for StdBackend {
 		});
 
 		Ok(())
+	}
+
+	fn renew_watches(&mut self) -> Vec<PathBuf> {
+		// FSEvents watches paths, so there a replaced directory stays watched
+		if cfg!(target_os = "macos") {
+			return Vec::new();
+		}
+
+		let replaced: Vec<(PathBuf, FileId)> = self
+			.watched_dirs
+			.iter()
+			.filter_map(|(path, watched)| {
+				// Missing for now (mid-swap, or deleted): looked at again next time
+				let current = get_file_id(path).ok()?;
+				(current != *watched).then(|| (path.clone(), current))
+			})
+			.collect();
+
+		let Some(debouncer) = &mut self.debouncer else {
+			return Vec::new();
+		};
+
+		replaced
+			.into_iter()
+			.filter_map(|(path, current)| {
+				debouncer.unwatch(&path).ok();
+
+				// Left on the old id when it fails, so the next pass retries
+				if let Err(err) = debouncer.watch(&path, true) {
+					warn!("Failed to watch the replaced directory {path:?}: {err}");
+					return None;
+				}
+
+				debug!("{path:?} was replaced by another directory; watching the new one");
+				self.watched_dirs.insert(path.clone(), current);
+
+				Some(path)
+			})
+			.collect()
 	}
 
 	fn pause(&mut self) {

@@ -22,6 +22,7 @@ mod install;
 mod lint;
 mod live;
 mod monetization;
+mod place;
 mod plan;
 mod plugin;
 mod registry;
@@ -175,6 +176,7 @@ impl Cli {
 			Commands::Init(command) => command.main(),
 			Commands::Serve(command) => command.main(),
 			Commands::Daemon(command) => command.main(),
+			Commands::Place(command) => command.main(),
 			Commands::Watch(command) => command.main(),
 			Commands::Build(command) => command.main(),
 			Commands::Sourcemap(command) => command.main(),
@@ -275,6 +277,7 @@ pub enum Commands {
 	Init(init::Init),
 	Serve(serve::Serve),
 	Daemon(daemon::Daemon),
+	Place(place::Place),
 	Watch(watch::Watch),
 	Build(build::Build),
 	Sourcemap(sourcemap::Sourcemap),

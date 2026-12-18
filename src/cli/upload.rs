@@ -75,7 +75,7 @@ pub struct Upload {
 	no_wait: bool,
 
 	/// Print one machine-readable JSON line per file (NDJSON)
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 

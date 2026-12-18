@@ -53,7 +53,7 @@ pub struct Refresh {
 	project: Option<PathBuf>,
 
 	/// Print the per-file outcomes as one JSON line
-	#[arg(long)]
+	#[arg(long, alias = "json")]
 	raw: bool,
 }
 
@@ -169,6 +169,12 @@ lazy_static! {
 pub fn auto_refresh_on_connect(core: Arc<Core>) {
 	tokio::task::spawn_blocking(move || {
 		let project_path = core.project().path.clone();
+
+		// The workspace docs describe the game through its main project file;
+		// every place rewriting them on connect would have them flip-flop
+		if core.project().is_additional_place() {
+			return;
+		}
 
 		if !debounce_allows(&project_path) {
 			debug!(

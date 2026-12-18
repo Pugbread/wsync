@@ -54,6 +54,14 @@ pub trait VfsBackend: Send {
 
 	fn watch(&mut self, path: &Path, recursive: bool) -> Result<()>;
 	fn unwatch(&mut self, path: &Path) -> Result<()>;
+
+	/// Reopens the recursive watches whose directory was replaced by another
+	/// one since, and returns those paths: what happened in them meanwhile was
+	/// not reported, so the caller has to read them again
+	fn renew_watches(&mut self) -> Vec<PathBuf> {
+		Vec::new()
+	}
+
 	fn pause(&mut self);
 	fn resume(&mut self);
 
@@ -158,6 +166,11 @@ impl Vfs {
 		lock!(self.inner).unwatch(path)
 	}
 
+	/// See [`VfsBackend::renew_watches`]
+	pub fn renew_watches(&self) -> Vec<PathBuf> {
+		lock!(self.inner).renew_watches()
+	}
+
 	pub fn pause(&self) {
 		lock!(self.inner).pause()
 	}
@@ -202,6 +215,51 @@ impl Vfs {
 mod tests {
 	use super::*;
 	use std::{fs, time::Duration};
+
+	/// Another place's daemon replaces a whole shared root in one rename. The
+	/// watch has to follow the path, not the directory that was moved away
+	#[test]
+	fn a_replaced_directory_stays_watched() {
+		let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+		let base = dir.path().canonicalize().unwrap();
+		let root = base.join("src");
+		let stage = base.join("stage");
+
+		fs::create_dir(&root).unwrap();
+		fs::create_dir(&stage).unwrap();
+		fs::write(stage.join("A.luau"), "return 1").unwrap();
+
+		let vfs = Vfs::new(true);
+		vfs.watch(&root, true).unwrap();
+		assert!(vfs.renew_watches().is_empty(), "nothing was replaced yet");
+
+		fs::rename(&root, base.join("old")).unwrap();
+		assert!(vfs.renew_watches().is_empty(), "a missing directory is left for later");
+		fs::rename(&stage, &root).unwrap();
+
+		if !cfg!(target_os = "macos") {
+			assert_eq!(vfs.renew_watches(), std::slice::from_ref(&root));
+		}
+
+		assert!(vfs.renew_watches().is_empty(), "renewed once");
+
+		std::thread::sleep(Duration::from_millis(500));
+		while vfs.receiver().try_recv().is_ok() {}
+
+		fs::write(root.join("A.luau"), "return 2 -- edited").unwrap();
+
+		let receiver = vfs.receiver();
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let mut seen = false;
+
+		while !seen && Instant::now() < deadline {
+			seen = receiver
+				.recv_timeout(Duration::from_millis(100))
+				.is_ok_and(|event| event.path() == root.join("A.luau"));
+		}
+
+		assert!(seen, "an edit in the new directory was not reported");
+	}
 
 	/// An edit that lands while the processor is writing is held and
 	/// delivered afterwards; the processor's own write is dropped as its echo

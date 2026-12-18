@@ -64,6 +64,10 @@ pub enum Reason {
 	/// A mid-session change clashed with Studio and Studio won
 	#[serde(rename = "conflict")]
 	Conflict,
+	/// The place's own copy of a shared script, saved from Studio before the
+	/// place's first connect replaced it with the shared one
+	#[serde(rename = "place-joined")]
+	PlaceJoined,
 	/// Studio's copy of what a Rojo-scope connect (or clash) replaced with
 	/// disk's version — Rojo itself would have discarded it
 	#[serde(rename = "studio-copy")]
@@ -75,6 +79,7 @@ impl Reason {
 		match self {
 			Self::InitialSync => "initial-sync",
 			Self::Conflict => "conflict",
+			Self::PlaceJoined => "place-joined",
 			Self::StudioCopy => "studio-copy",
 		}
 	}
@@ -155,13 +160,21 @@ pub fn safe_rel_path(path: &str) -> bool {
 
 pub struct BacklogStore {
 	workspace_dir: PathBuf,
+	state_dir: PathBuf,
 	entries: Mutex<Vec<Entry>>,
 }
 
 impl BacklogStore {
 	pub fn load(workspace_dir: &Path) -> Self {
+		Self::load_in(workspace_dir, &workspace_dir.join(BACKUPS_DIR))
+	}
+
+	/// `state_dir` is where the project keeps its runtime state
+	/// (`Project::state_dir`); entries still name workspace-relative paths
+	pub fn load_in(workspace_dir: &Path, state_dir: &Path) -> Self {
 		let store = Self {
 			workspace_dir: workspace_dir.to_owned(),
+			state_dir: state_dir.to_owned(),
 			entries: Mutex::new(Vec::new()),
 		};
 
@@ -179,7 +192,7 @@ impl BacklogStore {
 	}
 
 	fn root(&self) -> PathBuf {
-		self.workspace_dir.join(BACKUPS_DIR).join(BACKLOG_DIR)
+		self.state_dir.join(BACKLOG_DIR)
 	}
 
 	fn index_path(&self) -> PathBuf {

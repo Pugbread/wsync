@@ -5,7 +5,7 @@
 //! creations and deletions made on disk while the daemon was down), a real
 //! conflict (both moved → Studio wins, disk kept in the backlog), a
 //! Studio-only change (Studio wins, nothing backlogged), a connect from a
-//! different place (the base is ignored), and the daemon tree forgetting
+//! different place (refused), and the daemon tree forgetting
 //! what the backlog took, so a file rewritten there reaches Studio again.
 
 mod common;
@@ -324,7 +324,7 @@ async fn a_studio_only_change_wins_without_a_backlog_entry() {
 }
 
 #[tokio::test]
-async fn another_place_never_reads_this_base() {
+async fn another_place_applies_nothing() {
 	let daemon = project();
 	tokio::time::sleep(SETTLE).await;
 
@@ -335,14 +335,25 @@ async fn another_place_never_reads_this_base() {
 	let daemon = restart(daemon).await;
 	let c = child_ref_in(&daemon, "ServerScriptService", "C").await.unwrap();
 
-	// A different place: without a base, a disk-only file loses to Studio
-	// and is kept in the backlog — the Studio-first rule
-	let receipt = compare(&daemon, "sub-other-place", PLACE + 1, json!([add(&c, "C")])).await;
+	// The project names its place; another one neither reads the base nor
+	// wins anything as "Studio-first"
+	let (status, refused) = post_json(
+		&daemon,
+		"/compare",
+		&json!({
+			"submissionId": "sub-other-place",
+			"chunkIndex": 0,
+			"finalChunk": true,
+			"restart": true,
+			"place": place(PLACE + 1),
+			"entries": [add(&c, "C")],
+		}),
+	)
+	.await;
 
-	assert_eq!(receipt["threeWay"], false, "receipt: {receipt}");
-	assert_eq!(receipt["toStudio"], 0, "receipt: {receipt}");
-	assert!(!sss(&daemon).join("C.luau").exists());
-	assert_eq!(backlog_paths(&daemon), vec!["src/SSS/C.luau".to_owned()]);
+	assert_eq!(status, 403, "refused: {refused}");
+	assert_eq!(fs::read_to_string(sss(&daemon).join("C.luau")).unwrap(), NEW_C);
+	assert!(backlog_paths(&daemon).is_empty());
 }
 
 #[tokio::test]

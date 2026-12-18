@@ -48,6 +48,7 @@ local core = {
 	Meta = ref("Meta"),
 	Snapshot = ref("Snapshot"),
 	Error = ref("Error"),
+	SourceWatch = ref("SourceWatch"),
 }
 
 local function scriptFor(parent)

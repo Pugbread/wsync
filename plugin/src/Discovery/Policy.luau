@@ -38,7 +38,7 @@ Policy.PORT_MAX = 7990
 
 -- Match ranks, higher wins; the scan may stop early at MATCH_EXACT.
 Policy.MATCH_NONE = 0
-Policy.MATCH_WEAK = 1 -- claimless daemon for an unpublished place, or a placeIds claim that excludes this place
+Policy.MATCH_WEAK = 1 -- claimless daemon for an unpublished place
 Policy.MATCH_GAME = 2 -- gameId matches, no placeIds claim
 Policy.MATCH_EXACT = 3 -- gameId and placeId both match
 
@@ -109,8 +109,10 @@ end
 
 --- Rank a daemon's `/hello` claim against the open place (strict GameId):
 --- for a published place only daemons claiming our GameId qualify — a
---- claimless daemon never matches — with `placeIds` refining among them; an
---- unpublished place takes the first claimless daemon.
+--- claimless daemon never matches — and a daemon that names its places only
+--- matches those: it serves another place of this game, whose scripts must not
+--- land here or ours there. An unpublished place takes the first claimless
+--- daemon.
 function Policy.rankHello(hello: HelloClaim, place: PlaceIdentity): number
 	if place.gameId ~= 0 then
 		if hello.gameId ~= place.gameId then
@@ -120,7 +122,7 @@ function Policy.rankHello(hello: HelloClaim, place: PlaceIdentity): number
 		local placeIds = hello.placeIds
 
 		if placeIds and #placeIds > 0 then
-			return if table.find(placeIds, place.placeId) then Policy.MATCH_EXACT else Policy.MATCH_WEAK
+			return if table.find(placeIds, place.placeId) then Policy.MATCH_EXACT else Policy.MATCH_NONE
 		end
 
 		return Policy.MATCH_GAME
@@ -206,15 +208,18 @@ export type Event = {
 	project: string?,
 	broker: any?,
 	known: boolean?,
+	--- scan-none-broker: a project lists exactly this place, so serving it
+	--- needs no click
+	listed: boolean?,
 	attempt: number?,
 	total: number?,
 	message: string?,
 }
 
 --- What App must do after a transition: run the candidate scan, hand the
---- resolved address to Core, POST `/projects/init`, or start the bounded
---- daemon wait.
-export type Effect = "scan" | "connect" | "create" | "wait"
+--- resolved address to Core, POST `/projects/init`, start the bounded
+--- daemon wait, or watch for a daemon or the app to show up.
+export type Effect = "scan" | "connect" | "create" | "wait" | "watch"
 
 local WAIT_EXHAUSTED_MESSAGE = "The daemon did not appear — check the WSync app, then retry"
 local CREATE_FAILED_MESSAGE = "the WSync app could not create the project"
@@ -326,6 +331,14 @@ function Policy.step(state: State, event: Event): (State, Effect?)
 			end
 		elseif kind == "scan-none-broker" then
 			if state.name == "scanning" then
+				-- The app has a project that lists this very place and only
+				-- its daemon is missing: opening the place is request enough.
+				-- Anything else (a new game, a place nobody set up) waits for
+				-- the button
+				if event.known == true and event.listed == true then
+					return make("creating", state.generation, { broker = event.broker, known = true }), "create"
+				end
+
 				return make("create-ready", state.generation, {
 					broker = event.broker,
 					known = event.known == true,
@@ -334,7 +347,7 @@ function Policy.step(state: State, event: Event): (State, Effect?)
 			end
 		elseif kind == "scan-none-no-broker" then
 			if state.name == "scanning" then
-				return make("no-broker", state.generation), nil
+				return make("no-broker", state.generation), "watch"
 			end
 		elseif kind == "create-ok" then
 			if state.name == "creating" then
@@ -500,8 +513,8 @@ function Policy.describe(state: State, env: Env): Descriptor
 		}
 	elseif name == "no-broker" then
 		return {
-			status = "No WSync daemon for this place. Open the WSync desktop app "
-				.. "and choose a Projects folder (Settings) to enable project creation.",
+			status = "No WSync daemon for this place. Open the WSync desktop app and this place "
+				.. "connects by itself (the app needs a Projects folder, see its Settings).",
 			dot = "red" :: Dot,
 			action = "Retry",
 			back = false,

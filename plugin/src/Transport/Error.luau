@@ -1,3 +1,5 @@
+local HttpService = game:GetService("HttpService")
+
 local WSync = script:FindFirstAncestor("WSync")
 
 local Util = require(WSync.Util)
@@ -5,6 +7,8 @@ local Util = require(WSync.Util)
 export type Error = {
 	message: string,
 	kind: string,
+	--- The reason a WSync daemon or the app gave for refusing a JSON request
+	refusal: string?,
 }
 
 local Error = {
@@ -46,7 +50,17 @@ end
 
 function Error.fromResponse(response: { [string]: any }): Error
 	local message = response.Body ~= "" and response.Body or response.StatusMessage
-	return Error.__new(Util.interpolate(Error.Unknown.message, message), "Unknown")
+	local err = Error.__new(Util.interpolate(Error.Unknown.message, message), "Unknown")
+
+	local ok, body = pcall(function()
+		return HttpService:JSONDecode(response.Body)
+	end)
+
+	if ok and type(body) == "table" and type(body.error) == "string" then
+		err.refusal = body.error
+	end
+
+	return err
 end
 
 function Error.fromMessage(message: string): Error
