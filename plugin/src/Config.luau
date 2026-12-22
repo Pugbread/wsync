@@ -5,6 +5,7 @@ local WSync = script:FindFirstAncestor("WSync")
 local Util = require(WSync.Util)
 local Log = require(WSync.Log)
 local SyncScope = require(WSync.SyncScope)
+local Policy = require(WSync.Discovery.Policy)
 
 export type Level = "Place" | "Game" | "Global"
 -- Keys marked "retired" (Design §7.0 — the Studio-first ruling) stay in the
@@ -51,7 +52,7 @@ type Config = {
 -- them.
 local DEFAULTS = {
 	InitialSyncPriority = "Server",
-	Host = "localhost",
+	Host = Policy.LOCAL_HOST,
 	Port = 7978,
 	AutoConnect = true,
 	AutoReconnect = false,
@@ -103,6 +104,11 @@ function Config.load()
 	end
 end
 
+-- Show and use the effective local hostname, without rewriting saved settings.
+local function effective(setting, value)
+	return if setting == "Host" and type(value) == "string" then Policy.connectionHost(value) else value
+end
+
 function Config:get(setting, level, exact)
 	local default = DEFAULTS[setting]
 	local relevant = not level
@@ -122,7 +128,7 @@ function Config:get(setting, level, exact)
 	end
 
 	if exact then
-		return self.__configs[level][setting]
+		return effective(setting, self.__configs[level][setting])
 	end
 
 	if level and level ~= "Global" then
@@ -147,7 +153,7 @@ function Config:get(setting, level, exact)
 		local value = self.__configs[config][setting]
 
 		if value ~= nil then
-			return value
+			return effective(setting, value)
 		end
 	end
 

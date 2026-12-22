@@ -1,83 +1,53 @@
--- The Not Connected page (Design §9.2 as amended; user-ruled Ro-Sync model):
--- a status-driven connection card — place name, colored status dot, status
--- line and ONE dynamic action button — instead of Argon's host:port inputs.
--- Portless auto-discovery is the only primary flow; the Settings widget's
--- `Host`/`Port` remain the manual override and participate in discovery as
--- the first scan candidate. All wording, dot colors and button labels come
--- from `Discovery.Policy.describe`, driven by `App.flow` (the connection
--- state machine).
-
 local UserInputService = game:GetService("UserInputService")
-
 local WSync = script:FindFirstAncestor("WSync")
-local App = WSync.App
-local Components = App.Components
-
 local Fusion = require(WSync.Packages.Fusion)
-
 local Config = require(WSync.Config)
 local Place = require(WSync.Place)
 local Policy = require(WSync.Discovery.Policy)
-local Assets = require(App.Assets)
-local Theme = require(App.Theme)
+local Theme = require(WSync.App.Theme)
+local Panel = require(WSync.App.Components.Panel)
+local FolderPicker = require(WSync.App.Components.FolderPicker)
 
-local TextButton = require(Components.TextButton)
-local IconButton = require(Components.IconButton)
-local Container = require(Components.Container)
-local Padding = require(Components.Padding)
-local Corner = require(Components.Corner)
-local List = require(Components.List)
-local Text = require(Components.Text)
-local Box = require(Components.Box)
-
-local New = Fusion.New
-local Value = Fusion.Value
-local Cleanup = Fusion.Cleanup
-local Computed = Fusion.Computed
-local Children = Fusion.Children
-local Spring = Fusion.Spring
-local cleanup = Fusion.cleanup
-local peek = Fusion.peek
-
--- The create flow's dot color (Design §9.2: amber for create-ready and the
--- daemon wait); green and red reuse the diff palette
-local AMBER = Color3.fromRGB(235, 180, 75)
-
--- The "[ROJO IDENTIFIED]" tag (Rojo's own red)
-local ROJO_COLOR = Color3.fromRGB(225, 56, 53)
-
-type Props = {
-	App: { [string]: any },
+local Value, Computed, peek = Fusion.Value, Fusion.Computed, Fusion.peek
+local colors = Theme.Colors
+local indicators = {
+	neutral = colors.TextDimmed,
+	accent = colors.Accent,
+	green = colors.Success,
+	amber = colors.Warning,
+	red = colors.Error,
 }
 
-return function(props: Props): { Instance }
-	-- Poked by Settings changes so the idle/scanning lines stay truthful when
-	-- the user edits Host/Port/AutoDiscover while the card is visible
-	local configPulse = Value(0)
+-- Space below the header for two full folder rows, the footer, and
+-- optionally the hint and place title. More folders can always scroll.
+local WITH_HINT = 256
+local WITH_TITLE = 316
 
+return function(props): Frame
+	local app = props.App
+	local configPulse = Value(0)
+	local pageHeight = Value(app.pageHost.AbsoluteSize.Y)
 	local function repulse()
 		configPulse:set(peek(configPulse) + 1)
 	end
 
 	local connections = {
+		app.pageHost:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+			pageHeight:set(app.pageHost.AbsoluteSize.Y)
+		end),
 		Config:onChanged("AutoDiscover", repulse),
 		Config:onChanged("Host", repulse),
 		Config:onChanged("Port", repulse),
-		-- Escape backs out of the confirm step (best effort: Studio routes
-		-- keyboard input here only while the main view has focus)
 		UserInputService.InputBegan:Connect(function(input)
-			if input.KeyCode == Enum.KeyCode.Escape and peek(props.App.flow).name == "create-confirm" then
-				props.App:flowBack()
+			if input.KeyCode == Enum.KeyCode.Escape and peek(app.flow).name == "create-confirm" then
+				app:flowBack()
 			end
 		end),
 	}
 
 	local descriptor = Computed(function(use)
 		use(configPulse)
-
-		-- `Place.Name` is the resolved published name; raw `game.Name` in
-		-- edit mode is Studio's internal place-file name ("Place7")
-		return Policy.describe(use(props.App.flow), {
+		return Policy.describe(use(app.flow), {
 			placeName = Place.Name,
 			autoDiscover = Config:get("AutoDiscover") == true,
 			host = tostring(Config:get("Host")),
@@ -85,174 +55,103 @@ return function(props: Props): { Instance }
 		})
 	end)
 
-	local dotColor = Computed(function(use)
-		local dot = use(descriptor).dot
-
-		if dot == "green" then
-			return Theme.Colors.Diff.Add
-		elseif dot == "amber" then
-			return AMBER
-		elseif dot == "red" then
-			return Theme.Colors.Diff.Remove
-		else
-			return use(Theme.Colors.TextDimmed)
-		end
+	-- Keep the same option instances while the selection changes. Only a
+	-- new scan replaces the list, so clicking a row preserves scroll/focus.
+	local selected = Computed(function(use)
+		return use(app.flow).folderId
 	end)
-
-	local statusText = Computed(function(use)
-		return use(descriptor).status
+	local pickerGeneration = Computed(function(use)
+		local state = use(app.flow)
+		return if state.name == "create-confirm" and state.folders then state.generation else nil
 	end)
-
-	-- "[ROJO IDENTIFIED]": a daemon serving a team's Rojo repository
-	local tagText = Computed(function(use)
-		return use(descriptor).tag or ""
-	end)
-
-	local hasTag = Computed(function(use)
-		return use(descriptor).tag ~= nil
-	end)
-
-	-- The single dynamic action button: label and emphasis follow the state;
-	-- the instance is only rebuilt when the button appears or disappears
-	-- (nothing to click while the broker request runs)
-	local actionLabel = Computed(function(use)
-		return use(descriptor).action or ""
-	end)
-
-	local actionSolid = Computed(function(use)
-		return use(descriptor).action ~= "Cancel"
-	end)
-
-	local hasAction = Computed(function(use)
-		return use(descriptor).action ~= nil
-	end)
-
-	local actionButton = Computed(function(use)
-		if not use(hasAction) then
+	local picker = Computed(function(use)
+		local generation = use(pickerGeneration)
+		if not generation then
 			return nil
 		end
-
-		return TextButton {
-			Solid = actionSolid,
-			LayoutOrder = 3,
-			Text = actionLabel,
-			Activated = function()
-				props.App:flowAction()
+		return FolderPicker {
+			Folders = peek(app.flow).folders,
+			Selected = selected,
+			Choose = function(id)
+				app:dispatch({ kind = "select-folder", generation = generation, folderId = id })
+			end,
+			Refresh = function()
+				app:dispatch({ kind = "refresh" })
 			end,
 		}
-	end, cleanup)
+	end, Fusion.cleanup)
 
-	-- The confirm step's secondary Back button (step 2 of the two-step
-	-- Create Project confirm; Escape does the same)
-	local showBack = Computed(function(use)
-		return use(descriptor).back
+	local canSubmit = Computed(function(use)
+		return not use(pickerGeneration) or use(selected) ~= nil
 	end)
-
-	local backButton = Computed(function(use)
-		if not use(showBack) then
+	local label = Computed(function(use)
+		return use(descriptor).action
+	end)
+	local actions = Computed(function(use)
+		local action = use(label)
+		if not action then
 			return nil
 		end
-
-		return TextButton {
-			LayoutOrder = 2,
-			Text = "Back",
+		local back = peek(descriptor).back
+		local buttons = {}
+		if back then
+			table.insert(buttons, {
+				Name = "Back",
+				Text = "Back",
+				Share = 1 / 3,
+				Activated = function()
+					app:flowBack()
+				end,
+			})
+		end
+		table.insert(buttons, {
+			Name = "Continue",
+			Text = action,
+			Primary = action ~= "Cancel",
+			Enabled = canSubmit,
+			Share = if back then 2 / 3 else 1,
 			Activated = function()
-				props.App:flowBack()
+				app:flowAction()
 			end,
-		}
-	end, cleanup)
+		})
+		return Panel.actions(buttons)
+	end, Fusion.cleanup)
 
-	return {
-		List {},
-		-- The connection card
-		Box {
-			LayoutOrder = 1,
-			Size = UDim2.fromScale(1, 0),
-			[Cleanup] = connections,
-			[Children] = {
-				List {
-					Spacing = 6,
-				},
-				Padding {
-					Padding = 10,
-				},
-				Text {
-					LayoutOrder = 1,
-					Size = UDim2.new(1, 0, 0, 22),
-					AutomaticSize = Enum.AutomaticSize.None,
-					Text = if Place.Name ~= "" then Place.Name else "Untitled place",
-					Font = Theme.Fonts.Bold,
-					TextSize = Theme.TextSize.Medium,
-					TextTruncate = Enum.TextTruncate.AtEnd,
-				},
-				Text {
-					LayoutOrder = 2,
-					Size = UDim2.new(1, 0, 0, 16),
-					AutomaticSize = Enum.AutomaticSize.None,
-					Text = tagText,
-					Visible = hasTag,
-					Font = Theme.Fonts.Bold,
-					TextSize = Theme.TextSize.Small,
-					Color = ROJO_COLOR,
-				},
-				Container {
-					LayoutOrder = 3,
-					Size = UDim2.fromScale(1, 0),
-					[Children] = {
-						New "Frame" {
-							Size = UDim2.fromOffset(8, 8),
-							Position = UDim2.fromOffset(0, 6),
-							BackgroundColor3 = Spring(dotColor, Theme.SpringFastSpeed, Theme.SpringDamping),
-							BorderSizePixel = 0,
-							[Children] = {
-								Corner {
-									Radius = 4,
-								},
-							},
-						},
-						Text {
-							Position = UDim2.fromOffset(16, 0),
-							Size = UDim2.new(1, -16, 0, 0),
-							AutomaticSize = Enum.AutomaticSize.Y,
-							Text = statusText,
-							TextWrapped = true,
-							TextSize = Theme.TextSize.Small,
-							Color = Theme.Colors.TextDimmed,
-						},
-					},
-				},
-			},
-		},
-		Container {
-			LayoutOrder = 2,
-			Size = UDim2.fromScale(1, 0),
-			[Children] = {
-				List {
-					FillDirection = Enum.FillDirection.Horizontal,
-					HorizontalAlignment = Enum.HorizontalAlignment.Right,
-				},
-				IconButton {
-					Icon = Assets.Icons.Help,
-					BackgroundActive = Computed(function(use)
-						return use(props.App.helpWidget) ~= nil
-					end),
-					Activated = function()
-						props.App:help()
-					end,
-				},
-				IconButton {
-					Icon = Assets.Icons.Settings,
-					BackgroundActive = Computed(function(use)
-						return use(props.App.settingsWidget) ~= nil
-					end),
-					Activated = function()
-						props.App:settings()
-					end,
-					LayoutOrder = 1,
-				},
-				backButton,
-				actionButton,
-			},
-		},
+	-- Keep the choices in view even if the place title would fill a
+	-- short dock. The preceding step always shows the complete place name.
+	local intro = Panel.intro(
+		Computed(function(use)
+			return use(descriptor).label
+		end),
+		if Place.Name ~= "" then Place.Name else "Untitled place",
+		Computed(function(use)
+			return use(indicators[use(descriptor).dot])
+		end)
+	)
+	Fusion.Hydrate(intro) {
+		Visible = Computed(function(use)
+			return not use(pickerGeneration) or use(pageHeight) >= WITH_TITLE
+		end),
 	}
+
+	local page = Panel.page({
+		intro,
+		picker,
+		Panel.paragraph(
+			Computed(function(use)
+				return use(descriptor).status
+			end),
+			3,
+			{
+				Visible = Computed(function(use)
+					return not use(pickerGeneration) or not use(canSubmit) or use(pageHeight) >= WITH_HINT
+				end),
+				Size = Computed(function(use)
+					return if use(pickerGeneration) then Theme.TextSize.Small else Theme.TextSize.Medium
+				end),
+			}
+		),
+	}, actions, connections)
+	page.Name = "Connection"
+	return page
 end

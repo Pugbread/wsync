@@ -1,124 +1,68 @@
 local WSync = script:FindFirstAncestor("WSync")
-local App = WSync.App
-local Components = App.Components
-
 local Fusion = require(WSync.Packages.Fusion)
-
-local Theme = require(App.Theme)
-
+local manifest = require(WSync.manifest)
+local Theme = require(WSync.App.Theme)
+local Components = WSync.App.Components
 local Widget = require(Components.Plugin.Widget)
-local ScrollingContainer = require(Components.ScrollingContainer)
+local Panel = require(Components.Panel)
 local Container = require(Components.Container)
-local Padding = require(Components.Padding)
-local Input = require(Components.Input)
 local List = require(Components.List)
-local Text = require(Components.Text)
-local Box = require(Components.Box)
+local Input = require(Components.Input)
 
 local Children = Fusion.Children
 
-local function Entry(body: { any })
-	return Box {
-		Size = UDim2.fromScale(1, 0),
-		[Children] = {
-			Padding {},
-			List {
-				Spacing = 6,
-			},
-			body,
-		},
-	}
-end
-
-local function Header(text: string)
-	return Text {
-		Font = Theme.Fonts.Bold,
-		Text = text,
-	}
-end
-
-local function Paragraph(text: string)
-	return Text {
-		Text = text,
-		RichText = true,
-		TextWrapped = true,
-		TextSize = Theme.TextSize.Small,
-		Color = Theme.Colors.TextDimmed,
-	}
-end
-
-local function Link(text: string, url: string)
+local function section(order, title, text)
 	return Container {
+		LayoutOrder = order,
 		Size = UDim2.fromScale(1, 0),
 		[Children] = {
-			List {
-				HorizontalAlignment = Enum.HorizontalAlignment.Center,
-				Spacing = 8,
-			},
-			Text {
-				Font = Theme.Fonts.Bold,
-				Text = text,
-			},
-			Box {
-				AutomaticSize = Enum.AutomaticSize.XY,
-				[Children] = {
-					Padding {},
-					Input {
-						AutomaticSize = Enum.AutomaticSize.XY,
-						Text = url,
-						TextEditable = false,
-						TextSize = Theme.TextSize.Large,
-						Color = Theme.Colors.Brand,
-					},
-				},
-			},
+			List { Spacing = 5 },
+			Panel.paragraph(title, 1, { Font = Theme.Fonts.Medium, Color = Theme.Colors.Text, Size = 16 }),
+			Panel.paragraph(text, 2, { RichText = true }),
 		},
 	}
 end
 
-type Props = {
-	Closed: (() -> ())?,
-}
-
-return function(props: Props): DockWidgetPluginGui
+return function(props): DockWidgetPluginGui
 	return Widget {
 		Name = "WSync - Help",
 		OverrideEnabled = true,
-		MinimumSize = Vector2.new(400, 350),
+		MinimumSize = Vector2.new(280, 250),
+		FloatingSize = Vector2.new(364, 476),
 		Closed = props.Closed,
-		[Children] = {
-			Padding {
-				Right = 4,
+		[Children] = Panel.inspector({
+			Panel.paragraph("Sync a place", 1, { Font = Theme.Fonts.Bold, Color = Theme.Colors.Text, Size = 20 }),
+			section(
+				2,
+				"Set up your folders",
+				"In the WSync desktop app, open <b>Settings → Project folders</b>. Choose <b>Add folder</b> for each location you want to use."
+			),
+			section(
+				3,
+				"Start a new sync",
+				"Open a published place and select <b>Choose folder</b>. Pick a destination and select <b>Create &amp; sync</b>. WSync creates a subfolder for the project."
+			),
+			section(
+				4,
+				"Reconnect a project",
+				"Select <b>Connect</b> to find a running project, or <b>Open project</b> to start an existing one. WSync uses its registered location."
+			),
+			section(
+				5,
+				"Missing a folder?",
+				"Check that the folder is available in the desktop app, then select <b>Refresh</b> in the folder list."
+			),
+			section(6, "Terminal", "Run this command for the built-in documentation."),
+			Input {
+				LayoutOrder = 7,
+				Text = "wsync doc",
+				TextEditable = false,
+				ClearTextOnFocus = false,
+				Font = Theme.Fonts.Mono,
+				Color = Theme.Colors.Accent,
+				Size = UDim2.new(1, 0, 0, 22),
 			},
-			ScrollingContainer {
-				ScrollBar = true,
-				[Children] = {
-					List {
-						Spacing = 22,
-					},
-					Padding {
-						Padding = Theme.WidgetPadding,
-					},
-					Link("Learn more with the built-in docs:", "wsync doc"),
-					Entry {
-						Header "1. Setting up the project",
-						Paragraph "First you need to create a new WSync project. Run the <b>wsync init</b> command in your terminal, or use the WSync desktop app to add a project.",
-					},
-					Entry {
-						Header "2. Starting the daemon",
-						Paragraph "Serve the project with the <b>wsync serve</b> command, or toggle <b>Serve</b> on the project card in the WSync desktop app.",
-					},
-					Entry {
-						Header "3. Connecting",
-						Paragraph "With <b>Auto Discover</b> enabled, WSync scans localhost for a daemon whose project matches this place and connects automatically.",
-						Paragraph "You can always connect manually: make sure host and port match the daemon, then press <b>Connect</b>.",
-					},
-					Entry {
-						Header "4. Syncing",
-						Paragraph "Save your files to see changes in Roblox Studio. <b>Two-Way Sync</b> is on by default, so changes made in Studio are written back to the file system as well.",
-					},
-				},
-			},
-		},
+			Panel.paragraph("WSync v" .. manifest.package.version, 8, { Size = Theme.TextSize.Caption }),
+		}),
 	}
 end

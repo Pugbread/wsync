@@ -57,7 +57,6 @@ const DEFAULT_ROUTE = "projects";
 // Anything not in this object is not persisted — deliberately.
 const DEFAULT_STATE = Object.freeze({
   projects: [],
-  projectsRoot: null,
   activeProjectId: null,
   servedProjectIds: [],
   daemonSessions: {},
@@ -101,9 +100,10 @@ const app = {
   conflictsUnsupported: new Set(),
   /**
    * Not persisted: the project broker's last reported state (Design 8.4). The
-   * host owns it — it listens exactly while a Projects folder is authorized —
+   * host owns it and listens while a project folder is available,
    * so this is a mirror for the UI, never the source of truth.
    */
+  projectFolders: [],
   broker: { running: false, port: null, root: null, detail: "Off — authorize a folder." },
 };
 
@@ -350,41 +350,31 @@ function setActiveProject(projectId) {
 
 // ------------------------------------------------ projects folder + broker --
 //
-// Design 8.4. The host is authoritative on both halves: it persists the root
-// and it owns the listener, so everything here is "ask, then mirror". The
-// store's `projectsRoot` is kept in step so a view can read it synchronously.
-
+// Root grants are persisted by Rust. Do not echo picker results through the
+// debounced state patch, which could otherwise reinstate a removed folder.
 function getBrokerStatus() {
   return app.broker;
 }
 
+let folderRevision = 0;
 function applyBrokerAnswer(answer) {
-  if (answer?.broker) app.broker = answer.broker;
-  setState({ projectsRoot: answer?.root ?? null });
+  folderRevision++;
+  app.broker = answer.broker;
+  app.projectFolders = answer.folders;
   emit("broker", app.broker);
   return answer;
 }
 
-/** Ask the host where the broker stands. Never throws — Settings polls it. */
 async function refreshBrokerStatus() {
   if (!IS_TAURI) return app.broker;
+  const revision = ++folderRevision;
   try {
-    app.broker = await host.brokerStatus();
-    emit("broker", app.broker);
-  } catch {
-    // A host that cannot answer is not a reason to overwrite what we last knew.
+    const answer = await host.projectsRootGet();
+    if (revision === folderRevision) applyBrokerAnswer(answer);
+  } catch (error) {
+    if (revision === folderRevision) setStatus("Could not load project folders.", "warn");
   }
   return app.broker;
-}
-
-/** Authorize a folder through the native picker; the host starts the broker. */
-async function setProjectsRoot() {
-  return applyBrokerAnswer(await host.projectsRootSet());
-}
-
-/** Withdraw authorization; the host stops the broker and frees the port. */
-async function clearProjectsRoot() {
-  return applyBrokerAnswer(await host.projectsRootClear());
 }
 
 function servedProjectIds() {
@@ -762,14 +752,18 @@ async function stopProject(projectId) {
 async function reconcileSessions() {
   if (!IS_TAURI) return;
   const remembered = servedProjectIds().filter((id) => getProject(id));
-  if (remembered.length === 0) {
+  // A sync started through the broker can predate the window. Probe the
+  // host's snapshot too, without polling every project or starting anything.
+  const ids = new Set([...remembered, ...(app.info?.trackedProjectIds ?? [])]);
+  if (ids.size === 0) {
     if (servedProjectIds().length > 0) setState({ servedProjectIds: [] });
     return;
   }
 
   const alive = [];
   const sessions = { ...app.state.daemonSessions };
-  for (const projectId of remembered) {
+  for (const projectId of ids) {
+    if (!getProject(projectId)) continue;
     const status = await daemonStatus(projectId);
     if (status.running && status.session) {
       alive.push(projectId);
@@ -779,7 +773,7 @@ async function reconcileSessions() {
     }
   }
 
-  const dropped = remembered.length - alive.length;
+  const dropped = remembered.filter((id) => !alive.includes(id)).length;
   setState({ servedProjectIds: alive, daemonSessions: sessions });
   if (dropped > 0) {
     setStatus(
@@ -1153,9 +1147,11 @@ function buildApi() {
     // projects folder + broker (Design 8.4)
     getBrokerStatus,
     refreshBrokerStatus,
-    setProjectsRoot,
-    clearProjectsRoot,
-    revealProjectsRoot: () => host.projectsRootReveal(),
+    getProjectFolders: () => app.projectFolders,
+    addProjectFolder: async () => applyBrokerAnswer(await host.projectsRootSet()),
+    removeProjectFolder: async (id) => applyBrokerAnswer(await host.projectsRootRemove(id)),
+    defaultProjectFolder: async (id) => applyBrokerAnswer(await host.projectsRootDefault(id)),
+    revealProjectFolder: (id) => host.projectsRootReveal(id),
 
     // daemon lifecycle + transport
     serveProject,
@@ -1256,6 +1252,7 @@ async function boot() {
   scheduleThemeReveal(document.documentElement);
   setStatus("Loading…");
 
+  const releaseEvents = await installHostEventListeners();
   try {
     app.info = await host.appInfo();
     $root.dataset.platform = app.info.platform;
@@ -1302,8 +1299,8 @@ async function boot() {
   conflictBadge.invalidate();
   navigate(app.state.lastView ?? DEFAULT_ROUTE);
 
-  installHostEventListeners();
   await reconcileSessions();
+  releaseEvents();
   refreshLink();
   startBacklogPolling();
   // Seed the broker mirror: `broker:up` may already have fired during boot, and
@@ -1347,7 +1344,7 @@ function onProjectInit(event) {
       body:
         event.status === "existing"
           ? `${record.name} already existed — WSync is serving it.`
-          : `${record.name} was created in your projects folder and is starting now.`,
+          : `${record.name} was created in the selected folder and is starting now.`,
     });
     setStatus(`${record.name} was created from Studio.`, "ok");
   }
@@ -1359,25 +1356,35 @@ function onProjectInit(event) {
  * process killed from outside. Without these the UI would keep drawing a
  * session that no longer exists until the next poll.
  */
-function installHostEventListeners() {
+async function installHostEventListeners() {
+  // There is no event replay in Tauri. Subscribe first, then buffer anything
+  // newer than the boot snapshot until the registry and view are ready.
+  let queue = [];
+  const subscriptions = [];
+  function listen(name, handle) {
+    subscriptions.push(onHostEvent(name, (payload) => {
+      if (queue) queue.push(() => handle(payload));
+      else handle(payload);
+    }));
+  }
+
   // Design 8.4: the broker's own transitions. `broker:up` also fires at boot
   // for a folder authorized in an earlier run, which is the only way the
   // frontend learns about that one without polling.
-  onHostEvent("broker:up", (status) => {
+  listen("broker:up", (status) => {
     if (!status) return;
     app.broker = status;
-    if (status.root) setState({ projectsRoot: status.root });
     emit("broker", status);
   });
 
-  onHostEvent("broker:down", (status) => {
+  listen("broker:down", (status) => {
     app.broker = status ?? { running: false, port: null, root: null, detail: "Off." };
     emit("broker", app.broker);
   });
 
-  onHostEvent("project-init", onProjectInit);
+  listen("project-init", onProjectInit);
 
-  onHostEvent("daemon:up", (session) => {
+  listen("daemon:up", (session) => {
     if (!session?.projectId) return;
     app.daemonFailures.delete(session.projectId);
     // Includes a daemon that answers heartbeats again after being reported
@@ -1392,7 +1399,7 @@ function installHostEventListeners() {
     link.retryNow();
   });
 
-  onHostEvent("daemon:down", (event) => {
+  listen("daemon:down", (event) => {
     const projectId = event?.projectId;
     if (!projectId) return;
     // A `stopped` reason is our own teardown; the command already updated the
@@ -1426,6 +1433,13 @@ function installHostEventListeners() {
     refreshLink();
     void pollBacklog();
   });
+
+  await Promise.all(subscriptions);
+  return () => {
+    const pending = queue;
+    queue = null;
+    for (const apply of pending) apply();
+  };
 }
 
 /** The ledger's debounced write has to land before the state file is flushed. */

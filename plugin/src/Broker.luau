@@ -3,7 +3,7 @@
 -- amended; pinned wave-5 contract). The broker is the desktop app's helper
 -- listening on `127.0.0.1:7968-7971`; its `GET /hello` answers
 -- `{broker: true, projectInit: true}`, and `POST /projects/init` creates a
--- project from place *metadata only* — never a filesystem path.
+-- project using place metadata and an optional desktop-provided folder ID.
 --
 -- This module owns everything about that exchange that does not need a
 -- socket: hello recognition, init-request shaping, init-response parsing,
@@ -40,6 +40,72 @@ function Broker.isBrokerHello(value: any): boolean
 	return type(value) == "table" and value.broker == true and value.projectInit == true
 end
 
+-- Other local programs can occupy these ports. Never display a response
+-- body or an arbitrary transport error in the plugin.
+function Broker.connectionHint(failure: any): string?
+	local code = if type(failure) == "table" then failure.statusCode else nil
+	local message = if type(failure) == "table" then failure.message else failure
+	local text = if not code and type(message) == "string" then string.lower(message) else ""
+	if code == 429 or text:find("too many requests") or (text:find("exceed") and text:find("limit")) then
+		return "Too many requests. Wait a moment, then refresh."
+	end
+	if
+		text:find("permission")
+		or text:find("blocked")
+		or text:find("denied")
+		or text:find("not allowed")
+		or text:find("trust check")
+		or text:find("private ip")
+	then
+		return "Studio blocked the connection. Check WSync’s permission to access localhost, then refresh."
+	end
+	return nil
+end
+
+export type Folder = { id: string, name: string, isDefault: boolean? }
+
+local function validFolderId(id: unknown): boolean
+	return type(id) == "string" and #id == 32 and string.find(id, "[^0-9a-f]") == nil
+end
+
+--- nil means a legacy desktop with one implicit destination. An advertised
+--- but empty or malformed list must never fall back to a hidden default.
+function Broker.folders(hello: { [string]: any }): { Folder }?
+	if hello.folders == nil then
+		return nil
+	end
+
+	local folders: { Folder } = {}
+	if type(hello.folders) ~= "table" then
+		return folders
+	end
+
+	local seen: { [string]: boolean } = {}
+	for index, raw in ipairs(hello.folders) do
+		if type(raw) ~= "table" then
+			continue
+		end
+		local item = raw :: { [string]: unknown }
+		local id, name = item.id, item.name
+		if
+			type(id) == "string"
+			and validFolderId(id)
+			and not seen[id]
+			and type(name) == "string"
+			and name:find("%S")
+			and not name:find("%c")
+		then
+			seen[id] = true
+			table.insert(folders, {
+				id = id,
+				name = name,
+				isDefault = index == 1 and item.isDefault ~= false,
+			})
+		end
+	end
+	return folders
+end
+
 local function isCountingNumber(value: any): boolean
 	return type(value) == "number" and value == value and value >= 0 and value < math.huge and value % 1 == 0
 end
@@ -48,8 +114,13 @@ end
 --- with empty or unknown fields omitted rather than sent blank. Returns nil
 --- when the inputs cannot form a valid request (malformed request id or
 --- ids) — the caller treats that as a programming error, not a wire error.
-function Broker.shapeInitRequest(requestId: any, place: PlaceInfo): { [string]: any }?
-	if type(requestId) ~= "string" or #requestId < 16 or requestId:find("[^0-9a-f]") ~= nil then
+function Broker.shapeInitRequest(
+	requestId: any,
+	place: PlaceInfo,
+	folderId: string?,
+	existingOnly: boolean?
+): { [string]: any }?
+	if type(requestId) ~= "string" or #requestId < 16 or string.find(requestId, "[^0-9a-f]") ~= nil then
 		return nil
 	end
 
@@ -62,6 +133,15 @@ function Broker.shapeInitRequest(requestId: any, place: PlaceInfo): { [string]: 
 		gameId = place.gameId,
 		placeId = place.placeId,
 	}
+
+	if folderId ~= nil then
+		if not validFolderId(folderId) or existingOnly then
+			return nil
+		end
+		body.folderId = folderId
+	elseif existingOnly then
+		body.existingOnly = true
+	end
 
 	if type(place.gameName) == "string" and place.gameName ~= "" then
 		body.gameName = place.gameName

@@ -1,6 +1,6 @@
 // views/settings.js — Design 8.2's settings surface.
 //
-// Real end to end: Appearance (the theme engine), the Projects folder (the
+// Real end to end: Appearance (the theme engine), project folders (the
 // native picker plus persistence), the served-projects table, and **Secrets**
 // — the Open Cloud API key, held in the OS keychain with a 0600 file fallback.
 // What is left calls its real host command, receives `not_implemented`, and
@@ -23,7 +23,7 @@ export function mountSettings(root, api) {
         el("h1", { class: "view-title", text: "Settings" }),
         el("p", {
           class: "view-sub",
-          text: "Appearance, the projects folder, the API key and the Studio plugin apply immediately. Sections marked below are still waiting on the pieces they need.",
+          text: "Manage your workspace, project folders, and Studio plugin.",
         }),
       ),
     ),
@@ -75,136 +75,116 @@ export function mountSettings(root, api) {
   renderThemes();
   layout.append(section("Appearance", "Applies immediately and is remembered.", themeGrid));
 
-  // -------------------------------------------------------- projects folder --
-  //
-  // Design 8.4: authorizing a folder is not a preference, it is what turns the
-  // broker on. So both buttons call a host command that does the whole thing —
-  // persist the root *and* start or stop the listener — and this section only
-  // ever reports what came back.
+  // -------------------------------------------------------- project folders --
 
-  const rootValue = el("span", { class: "kv-value path" });
-  const brokerLine = el("div", { class: "row-sub" });
-  const brokerChip = el("span", { class: "chip", text: "Off" });
-  const rootBusy = { value: false };
-
-  const rootClearButton = el(
+  const folderList = el("div", { class: "sync-folders", role: "list", "aria-label": "Project folders" });
+  const folderStatus = el("div", { class: "sync-folder-status", role: "status" });
+  const addFolder = el(
     "button",
-    { class: "btn btn-sm", type: "button", on: { click: clearProjectsRoot } },
-    "Clear",
+    { class: "btn btn-primary", type: "button", on: { click: () => editFolders("add") } },
+    icon("folder", 14), "Add folder",
   );
-  const rootRevealButton = el(
+  const recheck = el(
     "button",
-    { class: "btn btn-sm", type: "button", on: { click: revealProjectsRoot } },
-    "Open",
+    { class: "btn btn-sm", type: "button", on: { click: () => editFolders("refresh") } },
+    icon("refresh", 14), "Refresh",
   );
-  const rootChooseButton = el(
-    "button",
-    { class: "btn", type: "button", on: { click: chooseProjectsRoot } },
-    icon("folder", 13),
-    "Choose folder",
-  );
+  let folderBusy = false;
 
   function renderProjectsRoot() {
-    const value = api.getState().projectsRoot;
+    const folders = api.getProjectFolders();
     const broker = api.getBrokerStatus();
+    addFolder.disabled = folderBusy;
+    recheck.disabled = folderBusy;
+    recheck.hidden = folders.length === 0 || (broker?.running && folders.every((folder) => folder.available));
+    folderList.replaceChildren();
+    for (const [index, folder] of folders.entries()) {
+      const action = (label, kind, disabled = false) =>
+        el("button", {
+          type: "button", class: "btn btn-sm", text: label, data: { action: kind },
+          title: kind === "remove" ? "Remove this location from WSync. Files stay on disk." : null,
+          "aria-label": label + " · " + folder.name, disabled: disabled || folderBusy,
+          on: { click: () => editFolders(kind, folder) },
+        });
+      folderList.append(el(
+        "div", { class: "sync-folder", role: "listitem" },
+        el("div", { class: "sync-folder-icon" }, icon("folder", 17)),
+        el("div", { class: "row-copy" },
+          el("div", { class: "sync-folder-title" },
+            el("strong", { text: folder.name, title: folder.name }),
+            index === 0 ? el("span", { class: "chip", text: "Default" }) : null,
+            !folder.available ? el("span", { class: "chip chip-warn", text: "Unavailable" }) : null,
+          ),
+          el("div", { class: "sync-folder-path", text: folder.path, title: folder.path }),
+        ),
+        el("div", { class: "row-actions" },
+          index !== 0 ? action("Make default", "default", !folder.available) : null,
+          action("Open", "open", !folder.available), action("Remove", "remove"),
+        ),
+      ));
+    }
 
-    rootValue.textContent = value ?? "Not set — Studio cannot create projects";
-    rootValue.title = value ?? "";
-    rootClearButton.hidden = !value;
-    rootRevealButton.hidden = !value;
-    rootClearButton.disabled = rootBusy.value;
-    rootRevealButton.disabled = rootBusy.value;
-    rootChooseButton.disabled = rootBusy.value;
-    rootChooseButton.textContent = rootBusy.value ? "Working…" : value ? "Change folder" : "Choose folder";
-    if (!rootBusy.value) rootChooseButton.prepend(icon("folder", 13));
-
-    // The broker's own words: "ready on port N", or why it is not.
-    brokerLine.textContent = broker?.running
-      ? `Ready on port ${broker.port} · 127.0.0.1 only · GET /hello, POST /projects/init`
-      : (broker?.detail ?? "Off — authorize a folder.");
-    brokerChip.textContent = broker?.running ? `Port ${broker.port}` : "Off";
-    // Authorized but not listening is a state worth flagging; nothing
-    // authorized is simply off.
-    brokerChip.className = `chip ${broker?.running ? "chip-ok" : value ? "chip-warn" : ""}`.trim();
+    const ready = broker?.running && folders.some((item) => item.available);
+    folderStatus.dataset.ready = String(!!ready);
+    folderStatus.textContent = ready
+      ? folders[0]?.available ? "Ready for Studio" : "Default unavailable. Choose a folder in Studio."
+      : folders.length ? (broker?.detail || "Check your folders") : "Add a folder to enable new syncs.";
   }
 
-  async function withRootBusy(work, failureTitle) {
-    rootBusy.value = true;
+  async function editFolders(action, folder) {
+    if (folderBusy) return;
+    const restoreFocus = document.activeElement?.closest(".sync-folder, .sync-folder-bar") != null;
+    const previousIndex = folder ? api.getProjectFolders().findIndex((item) => item.id === folder.id) : -1;
+    folderBusy = true;
     renderProjectsRoot();
     try {
-      await work();
-      renderProjectsRoot();
+      if (action === "refresh") {
+        await api.refreshBrokerStatus();
+        return;
+      }
+      if (action === "open") {
+        await api.revealProjectFolder(folder.id);
+        return;
+      }
+      if (action === "add") {
+        await api.addProjectFolder();
+        api.setStatus("Project folder added.", "ok");
+      } else if (action === "remove") {
+        await api.removeProjectFolder(folder.id);
+        api.setStatus("Folder removed from WSync. Files stayed in place.", "ok");
+      } else {
+        await api.defaultProjectFolder(folder.id);
+        api.setStatus(folder.name + " is now the default folder.", "ok");
+      }
     } catch (error) {
       if (!error?.isCancelled) {
-        api.toast(failureTitle, {
+        api.toast(action === "open" ? "Could not open folder" : "Could not update project folders", {
           kind: error?.isHostless ? "warn" : "err",
           body: error?.message ?? String(error),
         });
+        await api.refreshBrokerStatus();
       }
     } finally {
-      rootBusy.value = false;
+      folderBusy = false;
       renderProjectsRoot();
-    }
-  }
-
-  async function chooseProjectsRoot() {
-    await withRootBusy(async () => {
-      const answer = await api.setProjectsRoot();
-      api.setStatus(
-        answer?.broker?.running
-          ? `Studio can create projects in ${answer.name} — broker on port ${answer.broker.port}.`
-          : "Projects folder set, but the broker is not listening.",
-        answer?.broker?.running ? "ok" : "warn",
-      );
-    }, "Could not set the projects folder");
-  }
-
-  async function clearProjectsRoot() {
-    await withRootBusy(async () => {
-      await api.clearProjectsRoot();
-      api.setStatus("Projects folder cleared — the broker is off.");
-    }, "Could not clear the projects folder");
-  }
-
-  async function revealProjectsRoot() {
-    try {
-      await api.revealProjectsRoot();
-    } catch (error) {
-      api.toast("Could not open that folder", {
-        kind: error?.isHostless ? "warn" : "err",
-        body: error?.message ?? String(error),
-      });
+      if (restoreFocus && root.isConnected && document.activeElement === document.body) {
+        const current = api.getProjectFolders().findIndex((item) => item.id === folder?.id);
+        const index = current >= 0 ? current : Math.min(previousIndex, folderList.children.length - 1);
+        const row = folderList.children[index];
+        const next = row?.querySelector("button[data-action=open]:enabled") ?? addFolder;
+        next.focus({ preventScroll: true });
+      }
     }
   }
 
   renderProjectsRoot();
   void api.refreshBrokerStatus().then(renderProjectsRoot);
-
   layout.append(
     section(
-      "Projects folder",
-      "Where projects created from Studio are written. Authorizing a folder is what allows Studio-triggered creation at all — the broker listens only while one is set.",
-      el(
-        "div",
-        { class: "row" },
-        el("div", { class: "row-copy" }, el("div", { class: "row-title", text: "Authorized folder" }), rootValue),
-        el("div", { class: "row-actions" }, rootRevealButton, rootClearButton, rootChooseButton),
-      ),
-      el(
-        "div",
-        { class: "row" },
-        el(
-          "div",
-          { class: "row-copy" },
-          el("div", { class: "row-title", text: "Project broker" }),
-          brokerLine,
-        ),
-        el("div", { class: "row-actions" }, brokerChip),
-      ),
-      el("p", {
-        class: "field-hint",
-        text: "WSync creates exactly one direct child of this folder per request, from a slug it derives itself. Studio never supplies a path, and a name already taken by a symbolic link is refused rather than followed.",
-      }),
+      "Project folders",
+      "Choose one of these folders in Studio when you start a new sync. Existing projects stay where they are.",
+      folderList,
+      el("div", { class: "sync-folder-bar" }, folderStatus, el("div", { class: "row-actions" }, addFolder, recheck)),
     ),
   );
 
@@ -842,7 +822,6 @@ export function mountSettings(root, api) {
 
   const unsubscribers = [
     api.onBus("state", (changed) => {
-      if ("projectsRoot" in changed) renderProjectsRoot();
       if ("servedProjectIds" in changed || "daemonSessions" in changed) {
         renderServed();
         // Both the plugin's protocol check and the About line read a *served*
@@ -863,7 +842,7 @@ export function mountSettings(root, api) {
     }),
   ];
 
-  api.setStatus("Appearance, projects folder, the API key and the plugin install are live.");
+  api.setStatus("Settings changes apply immediately.");
 
   return () => {
     for (const unsubscribe of unsubscribers) unsubscribe();

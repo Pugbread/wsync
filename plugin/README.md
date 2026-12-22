@@ -7,7 +7,17 @@ long-poll fallback for Studio builds without `CreateWebStreamClient`.
 
 Part of the [WSync](../Design.md) project. The plugin discovers a matching
 daemon automatically (localhost port scan `7978–7990`, GameId match), or
-connects to an explicit host and port.
+connects to an explicit host and port. The plugin uses `localhost` for local
+connections, including saved loopback IPs and the desktop folder lookup on
+ports `7968–7971`.
+
+## Choose a project folder
+
+1. Open **Settings → Project folders** in WSync desktop. Use **Add folder** for each destination. **Make default** sets the initial choice.
+2. For a new published place, select **Choose folder** in the plugin. Pick a destination, then **Create & sync**. WSync makes a project subfolder there.
+3. Use **Refresh** after changing folders on the desktop. If a destination disappears, select another one before creating the project.
+
+**Open project** reconnects a registered game at its current location. Changing the default or removing a folder from Settings leaves existing projects and files in place.
 
 ## Attribution
 

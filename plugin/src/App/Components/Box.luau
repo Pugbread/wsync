@@ -32,7 +32,7 @@ type Props = {
 return function(props: Props): Frame
 	return Hydrate(Container {
 		Size = UDim2.fromOffset(120, Theme.CompSizeY.Large),
-		BackgroundColor3 = props.BackgroundColor or Theme.Colors.Background,
+		BackgroundColor3 = props.BackgroundColor or Theme.Colors.ActiveBackground,
 		BackgroundTransparency = props.BackgroundTransparency or 0,
 		[Children] = {
 			Border {

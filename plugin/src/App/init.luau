@@ -1,5 +1,4 @@
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
 
 local plugin = script:FindFirstAncestorWhichIsA("Plugin")
 
@@ -14,10 +13,8 @@ local Pages = script.Pages
 local Fusion = require(Packages.Fusion)
 local Signal = require(Packages.Signal)
 
-local manifest = require(WSync.manifest)
 local Config = require(WSync.Config)
 local Types = require(WSync.Types)
-local Util = require(WSync.Util)
 local Log = require(WSync.Log)
 local Core = require(WSync.Core)
 local Discovery = require(WSync.Discovery)
@@ -26,15 +23,11 @@ local describeChanges = require(Helpers.describeChanges)
 
 local Assets = require(script.Assets)
 local Loader = require(script.Loader)
-local Theme = require(script.Theme)
 
 local Toolbar = require(Components.Plugin.Toolbar)
 local ToolbarButton = require(Components.Plugin.ToolbarButton)
 local Widget = require(Components.Plugin.Widget)
-local Container = require(Components.Container)
-local Padding = require(Components.Padding)
-local Text = require(Components.Text)
-local List = require(Components.List)
+local Panel = require(Components.Panel)
 
 local NotConnected = require(Pages.NotConnected)
 local Connecting = require(Pages.Connecting)
@@ -47,15 +40,11 @@ local Settings = require(Widgets.Settings)
 local Help = require(Widgets.Help)
 local Diff = require(Widgets.Diff)
 
-local New = Fusion.New
 local Value = Fusion.Value
-local Spring = Fusion.Spring
 local OnEvent = Fusion.OnEvent
 local OnChange = Fusion.OnChange
 local Observer = Fusion.Observer
-local Computed = Fusion.Computed
 local Children = Fusion.Children
-local cleanup = Fusion.cleanup
 local peek = Fusion.peek
 
 local RECONNECT_INTERVAL = 5
@@ -94,9 +83,8 @@ function App.new()
 	-- (Design §9.2 as amended; pure transitions in Discovery.Policy)
 	self.flow = Value(Policy.initialState())
 
-	self.rootSize = Value(Vector2.new(300, 200))
 	self.icon = Value(Assets.WSync.Logo)
-	self.pages = Value({})
+	self.pageHost = Panel.host()
 
 	self.settingsWidget = Value(nil)
 	self.helpWidget = Value(nil)
@@ -118,15 +106,13 @@ function App.new()
 
 	Widget {
 		Name = "WSync",
-		MinimumSize = peek(self.rootSize),
+		MinimumSize = Vector2.new(280, 280),
+		FloatingSize = Vector2.new(334, 374),
 		Enabled = isOpen,
 		[OnChange "Enabled"] = function(isEnabled)
 			isOpen:set(isEnabled)
 		end,
-		[OnChange "AbsoluteSize"] = function(size)
-			self.rootSize:set(size)
-		end,
-		[Children] = self.pages,
+		[Children] = Panel.shell(self, self.pageHost),
 	}
 
 	plugin.Unloading:Connect(Observer(isOpen):onChange(function()
@@ -160,114 +146,15 @@ function App:setIcon(icon: ("Ok" | "Warn" | "Error")?)
 	end
 end
 
-function App:setPage(page)
-	local pages = peek(self.pages)
-
-	for id, child in pages do
-		if child._finished then
-			page[id] = nil
-			continue
-		end
-
-		task.spawn(function()
-			child._destructor(child._value)
-			child._finished = true
-		end)
+-- Own one page at a time. Page-scoped subscriptions and timers are
+-- released on replacement, independently of the permanent header.
+function App:setPage(page: Frame)
+	local previous = self.currentPage
+	self.currentPage = page
+	page.Parent = self.pageHost
+	if previous then
+		previous:Destroy()
 	end
-
-	local size = Value(UDim2.fromScale(1, 1))
-
-	-- Extremely hacky way to smoothly transition between pages
-	page = Computed(function()
-		return New "Frame" {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.fromScale(0.5, 0.5),
-			Size = Spring(size, 10),
-			BackgroundColor3 = Theme.Colors.Background,
-			BorderSizePixel = 0,
-			[Children] = {
-				List {
-					VerticalAlignment = Enum.VerticalAlignment.Center,
-					HorizontalAlignment = Enum.HorizontalAlignment.Center,
-					Spacing = 8,
-				},
-				Padding {
-					Padding = Theme.WidgetPadding,
-				},
-				Container {
-					Size = UDim2.fromScale(1, 0),
-					[Children] = {
-						-- Text wordmark instead of Argon's banner image
-						-- (TODO(phase-3-polish): dedicated WSync banner asset).
-						Text {
-							Size = UDim2.fromOffset(155, 35),
-							AutomaticSize = Enum.AutomaticSize.None,
-							Text = "WSync",
-							Font = Theme.Fonts.Bold,
-							Color = Theme.Colors.Brand,
-							Scaled = true,
-							TextSize = 32,
-							TextXAlignment = Enum.TextXAlignment.Left,
-						},
-						Text {
-							AnchorPoint = Vector2.new(1, 1),
-							Position = UDim2.new(1, -3, 1, 0),
-							Text = `v{manifest.package.version}`,
-							Color = Theme.Colors.TextDimmed,
-							TextSize = Theme.TextSize.Small,
-						},
-					},
-				},
-				Container {
-					Size = UDim2.fromScale(1, 0),
-					[Children] = page,
-				},
-			},
-		}
-	end, function(page)
-		if not page then
-			return
-		end
-
-		local TWEEN_INFO = TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
-		TweenService:Create(page, TWEEN_INFO, { BackgroundTransparency = 1 }):Play()
-
-		for _, descendant in page:GetDescendants() do
-			local properties = {}
-
-			if descendant:IsA("GuiObject") then
-				if descendant:IsA("GuiButton") then
-					descendant.Active = false
-				end
-
-				properties.BackgroundTransparency = 1
-
-				if descendant:IsA("TextLabel") or descendant:IsA("TextButton") or descendant:IsA("TextBox") then
-					properties.TextTransparency = 1
-				elseif descendant:IsA("ImageLabel") or descendant:IsA("ImageButton") then
-					properties.ImageTransparency = 1
-				end
-			end
-
-			if descendant:IsA("UIStroke") then
-				properties.Transparency = 1
-			end
-
-			if next(properties) then
-				TweenService:Create(descendant, TWEEN_INFO, properties):Play()
-			end
-		end
-
-		page.ZIndex = 2
-
-		size:set(UDim2.fromScale(1.2, 1))
-
-		task.wait(0.2)
-		cleanup(page)
-	end)
-
-	pages[Util.generateGUID()] = page
-	self.pages:set(pages)
 end
 
 function App:home()
@@ -351,10 +238,8 @@ function App:dispatch(event)
 
 	self.flow:set(state)
 
-	-- A Rojo daemon the plugin found by itself waits for a click: make sure
-	-- the status card with its Connect button is what is showing (after an
-	-- AutoReconnect the Error page may still be up)
-	if state.name == "rojo-ready" and current.name ~= "rojo-ready" then
+	-- An automatic retry may start while the error panel is still open.
+	if effect == "scan" and self.currentPage.Name ~= "Connection" then
 		self:home()
 	end
 
@@ -405,7 +290,7 @@ function App:flowAction()
 	elseif name == "create-confirm" then
 		self:dispatch({ kind = "confirm" })
 	elseif name == "no-broker" or name == "error" then
-		self:dispatch({ kind = "retry" })
+		self:dispatch({ kind = "refresh" })
 	end
 end
 
@@ -452,7 +337,7 @@ function App:__runScan(state)
 			return
 		end
 
-		local broker = Discovery.findBroker(continuing):expect()
+		local broker, hint = Discovery.findBroker(continuing):expect()
 
 		if not continuing() then
 			return
@@ -465,10 +350,17 @@ function App:__runScan(state)
 				"Connect: discovery found no matching daemon (project broker present"
 					.. if known then ", knows this game)" else ")"
 			)
-			self:dispatch({ kind = "scan-none-broker", generation = generation, broker = broker, known = known })
+			self:dispatch({
+				kind = "scan-none-broker",
+				generation = generation,
+				broker = broker,
+				known = known,
+				unpublished = game.GameId == 0,
+				folders = Discovery.folders(broker.hello),
+			})
 		else
-			Log.stage("Connect: discovery found no matching daemon and no project broker")
-			self:dispatch({ kind = "scan-none-no-broker", generation = generation })
+			Log.stage("Connect: " .. (hint or "No matching daemon or WSync desktop broker on localhost"))
+			self:dispatch({ kind = "scan-none-no-broker", generation = generation, message = hint })
 		end
 	end)
 end
@@ -488,14 +380,14 @@ function App:__beginConnect(state)
 end
 
 --- POST the open place's metadata to the desktop broker (pinned wave-5
---- contract). Reached exclusively through the confirm step.
+--- contract). New projects require confirmation. Existing ones only reopen.
 function App:__runCreate(state)
 	local generation = state.generation
 	local broker = state.broker
 
 	task.spawn(function()
 		local ok, result = pcall(function()
-			return Discovery.createProject(broker):expect()
+			return Discovery.createProject(broker, state.folderId, state.known):expect()
 		end)
 
 		if ok then
@@ -629,7 +521,7 @@ function App:__connectTo(host: string, port: number, generation: number)
 
 		self.lastSync:set(os.time())
 
-		self.lastSyncKind:set(Config:get("InitialSyncPriority"))
+		self.lastSyncKind:set("Initial")
 
 		self:setPage(Connected {
 			App = self,
@@ -689,11 +581,7 @@ function App:__connectTo(host: string, port: number, generation: number)
 
 	self.core:onSync(function(kind, data)
 		self.lastSync:set(os.time())
-		self.lastSyncKind:set(
-			(kind == "SyncChanges" or kind == "SyncDetails") and "Server"
-				or kind == "SyncbackChanges" and "Client"
-				or "None"
-		)
+		self.lastSyncKind:set(kind == "SyncChanges" and "Server" or kind == "SyncbackChanges" and "Client" or "None")
 
 		if kind == "SyncDetails" then
 			project:set(data)
@@ -727,7 +615,7 @@ function App:__connectTo(host: string, port: number, generation: number)
 		if Config:get("AutoReconnect") and not Core.wasFatal(err) then
 			task.wait(RECONNECT_INTERVAL)
 
-			if self.lastUpdate + RECONNECT_INTERVAL <= os.clock() then
+			if self.currentPage.Name == "ConnectionError" and self.lastUpdate + RECONNECT_INTERVAL <= os.clock() then
 				self:connect(true)
 			end
 		end

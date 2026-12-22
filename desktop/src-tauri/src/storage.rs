@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager as _};
 
 use crate::error::{HostError, HostResult};
 
-/// Every key the webview is allowed to read or write, per Design 8.3.
+/// Keys the host persists. Folder grants are writable only through picker commands.
 ///
 /// This is the whole persisted surface. Adding a key means adding it here and
 /// giving it a default below — a `state_set` for anything else is rejected, so
@@ -24,6 +24,7 @@ use crate::error::{HostError, HostResult};
 pub(crate) const STATE_KEYS: &[&str] = &[
     "projects",
     "projectsRoot",
+    "projectFolders",
     "activeProjectId",
     "servedProjectIds",
     "daemonSessions",
@@ -43,6 +44,7 @@ pub(crate) fn default_document() -> Map<String, Value> {
     let mut document = Map::new();
     document.insert("projects".into(), Value::Array(Vec::new()));
     document.insert("projectsRoot".into(), Value::Null);
+    document.insert("projectFolders".into(), Value::Array(Vec::new()));
     document.insert("activeProjectId".into(), Value::Null);
     document.insert("servedProjectIds".into(), Value::Array(Vec::new()));
     document.insert("daemonSessions".into(), Value::Object(Map::new()));

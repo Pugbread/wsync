@@ -3,7 +3,7 @@
 --
 -- Discovery is the connection flow (user-ruled Ro-Sync model): `scan` probes
 -- an ordered candidate list — the Settings `Host:Port` override first, then
--- `127.0.0.1:7978-7990` (deduplicated) — with `GET /hello` and matches the
+-- `localhost:7978-7990` (deduplicated) — with `GET /hello` and matches the
 -- responses against the open place:
 --
 --   * published place  — only daemons whose `gameId` equals `game.GameId`
@@ -19,14 +19,14 @@
 -- GameId/PlaceIds prompt behavior.
 --
 -- Create Project (pinned): when the scan finds no matching daemon, App
--- probes `127.0.0.1:7968-7971` for the desktop broker (`findBroker`). A
+-- probes `localhost:7968-7971` for the desktop broker (`findBroker`). A
 -- broker hello (`{broker: true, projectInit: true}`) surfaces the explicit
 -- Create Project flow — never automatic. For a NEW game it is the two-step
 -- confirm; when the hello's `games` list already names this GameId
--- (`brokerKnowsGame`) the button reads "Serve Project" and one click POSTs
+-- (`brokerKnowsGame`) the button reads "Open project" and one click POSTs
 -- straight away, because the broker's existing-gameId rule adopts and serves
 -- the project it already has instead of creating a duplicate. Either way the
--- POST carries place *metadata only* (never a filesystem path) to
+-- POST carries place metadata and a folder ID (never a filesystem path) to
 -- `/projects/init` (`createProject`), then `waitForDaemon` re-scans the
 -- candidate list with bounded, cancellable retries until the project's
 -- daemon answers (the broker stamps the project's gameId, so the strict
@@ -39,6 +39,7 @@ local Promise = require(WSync.Packages.Promise)
 local Types = require(WSync.Types)
 local Transport = require(WSync.Transport)
 local Config = require(WSync.Config)
+local Place = require(WSync.Place)
 local Broker = require(WSync.Broker)
 local Log = require(WSync.Log)
 local Hex = require(WSync.Transport.Hex)
@@ -63,6 +64,7 @@ export type BrokerMatch = {
 local Discovery = {}
 
 Discovery.Policy = Policy
+Discovery.folders = Broker.folders
 Discovery.PORT_MIN = Policy.PORT_MIN
 Discovery.PORT_MAX = Policy.PORT_MAX
 Discovery.BROKER_PORT_MIN = Broker.PORT_MIN
@@ -159,34 +161,30 @@ function Discovery.brokerKnowsGame(hello: { [string]: any }): boolean
 	return false
 end
 
---- Probe the broker port range. Resolves a `BrokerMatch` when a hello
---- answers `{broker: true, projectInit: true}`, nil otherwise; never
---- rejects.
+--- Probe the whole range before reporting a failure. A later port can
+--- still be the desktop app. A miss may include a safe, actionable hint.
 function Discovery.findBroker(shouldContinue: (() -> boolean)?)
 	local function continuing(): boolean
 		return not shouldContinue or shouldContinue()
 	end
 
 	return Promise.new(function(resolve)
+		local hint: string? = nil
 		for port = Broker.PORT_MIN, Broker.PORT_MAX do
 			if not continuing() then
 				return resolve(nil)
 			end
 
-			local hello: { [string]: any }? = Http.getJson(`http://{Policy.LOCAL_HOST}:{port}/hello`)
-				:andThen(function(response)
-					local ok, decoded = pcall(function()
-						return response:decode()
-					end)
+			local ok, response = Http.getJson(`http://{Policy.LOCAL_HOST}:{port}/hello`):await()
+			if not ok then
+				hint = hint or Broker.connectionHint(response)
+				continue
+			end
 
-					return if ok then decoded else nil
-				end)
-				:catch(function()
-					return nil
-				end)
-				:expect()
-
-			if hello ~= nil and Broker.isBrokerHello(hello) then
+			local decoded, hello = pcall(function()
+				return response:decode()
+			end)
+			if decoded and Broker.isBrokerHello(hello) then
 				Log.debug(`Discovery: project-init broker on port {port}`)
 
 				return resolve({
@@ -197,7 +195,7 @@ function Discovery.findBroker(shouldContinue: (() -> boolean)?)
 			end
 		end
 
-		return resolve(nil)
+		return resolve(nil, hint)
 	end)
 end
 
@@ -216,22 +214,8 @@ local function placeInfo(): Broker.PlaceInfo
 		creatorId = creatorIdValue
 	end
 
-	-- The published place name. Studio's edit-mode `game.Name` is the internal
-	-- place-file name ("Place3"), not what the creator titled the place, so ask
-	-- MarketplaceService — the one API that returns the real name in edit mode.
-	-- It yields (web call) and is only reachable for a published place; fall
-	-- back to `game.Name` for an unpublished one.
-	local placeName: string? = if game.Name ~= "" then game.Name else nil
-
-	if game.PlaceId ~= 0 then
-		local infoOk, info = pcall(function()
-			return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
-		end)
-
-		if infoOk and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
-			placeName = info.Name
-		end
-	end
+	-- Use the same resolved name the user reviewed in the picker.
+	local placeName = Place.Name
 
 	return {
 		gameId = game.GameId,
@@ -247,20 +231,27 @@ end
 --- the open place's metadata. Resolves `{slug, status}` (`Broker.InitOk`);
 --- rejects with a human-readable message on any failure (unreachable broker
 --- included).
-function Discovery.createProject(broker: BrokerMatch)
+function Discovery.createProject(broker: BrokerMatch, folderId: string?, existingOnly: boolean?)
 	return Promise.new(function(resolve, reject)
-		local body = Broker.shapeInitRequest(Hex.encode(generateRef()), placeInfo())
+		if not existingOnly and broker.hello.folders ~= nil and folderId == nil then
+			return reject("Choose a project folder before creating this sync.")
+		end
+
+		local body = Broker.shapeInitRequest(Hex.encode(generateRef()), placeInfo(), folderId, existingOnly)
 
 		if body == nil then
 			return reject("could not shape the project request from this place's metadata")
 		end
 
-		local responseOk, response = pcall(function()
-			return Http.postJson(`http://{broker.host}:{broker.port}/projects/init`, body):expect()
-		end)
+		local responseOk, response = Http.postJson(`http://{broker.host}:{broker.port}/projects/init`, body):await()
 
 		if not responseOk then
-			return reject("the WSync app stopped answering — is it still running?")
+			if type(response) == "table" and response.statusCode == 409 then
+				return reject("The project or its folder changed. Refresh to check your options.")
+			end
+			return reject(
+				Broker.connectionHint(response) or "Could not start the sync. Check the desktop app and refresh."
+			)
 		end
 
 		local decodedOk, decoded = pcall(function()

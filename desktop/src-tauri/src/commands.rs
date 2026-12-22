@@ -23,6 +23,7 @@ use crate::{
     broker::BrokerStatus,
     daemon::{DaemonResponse, DaemonSession, DaemonStatus},
     error::{HostError, HostResult},
+    folders::{self, Change, Folder},
     plugin_install,
     secrets::{self, SecretStatus},
     storage, AppState,
@@ -45,12 +46,13 @@ pub(crate) struct AppInfo {
     state_file: String,
     secrets_file: String,
     daemons_dir: String,
+    tracked_project_ids: Vec<String>,
 }
 
 #[tauri::command]
-pub(crate) fn app_info(state: State<'_, AppState>) -> AppInfo {
+pub(crate) async fn app_info(state: State<'_, AppState>) -> HostResult<AppInfo> {
     let paths = &state.paths;
-    AppInfo {
+    Ok(AppInfo {
         name: "WSync",
         version: env!("CARGO_PKG_VERSION"),
         protocol: crate::PROTOCOL,
@@ -61,7 +63,8 @@ pub(crate) fn app_info(state: State<'_, AppState>) -> AppInfo {
         state_file: paths.state_file.display().to_string(),
         secrets_file: paths.secrets_file.display().to_string(),
         daemons_dir: paths.daemons_dir.display().to_string(),
-    }
+        tracked_project_ids: state.daemons.tracked_project_ids().await,
+    })
 }
 
 const fn platform_name() -> &'static str {
@@ -96,6 +99,11 @@ pub(crate) async fn state_set(
     state: State<'_, AppState>,
     patch: Map<String, Value>,
 ) -> HostResult<Value> {
+    if patch.contains_key("projectsRoot") || patch.contains_key("projectFolders") {
+        return Err(HostError::invalid_argument(
+            "Use the project folder picker to manage sync locations.",
+        ));
+    }
     let _guard = state.state_lock.lock().await;
     storage::merge_document(&state.paths.state_file, patch)
 }
@@ -165,97 +173,88 @@ fn folder_name(path: &std::path::Path) -> String {
 
 // ------------------------------------------------- projects folder + broker --
 //
-// Design 8.4: the broker listens **only while a Projects folder is authorized**.
-// Authorization is therefore not a preference the webview writes into state —
-// it is a host operation with a lifecycle attached, which is why these four
-// commands exist instead of a `projectsRoot` key the settings view could set.
-//
-// The root is persisted here as well as returned, so a folder authorized in one
-// run is still authorized in the next even if the webview never asks.
-
+// The webview selects an authorized folder by ID. Only the native picker
+// supplies new paths. Folder grants never pass through the generic state setter.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectsRoot {
-    /// The authorized folder, or `None` when Studio cannot create projects.
-    root: Option<String>,
-    name: Option<String>,
+    folders: Vec<Folder>,
     broker: BrokerStatus,
 }
 
-async fn projects_root_answer(state: &AppState, root: Option<String>) -> ProjectsRoot {
-    ProjectsRoot {
-        name: root.as_deref().map(|root| folder_name(std::path::Path::new(root))),
-        root,
-        broker: state.broker.status().await,
-    }
+async fn read_folders(state: &AppState) -> HostResult<Vec<PathBuf>> {
+    let _guard = state.state_lock.lock().await;
+    Ok(folders::read(&storage::read_document(
+        &state.paths.state_file,
+    )?))
 }
 
-/// What is authorized right now, and whether the broker is up on it.
+async fn change_folders(state: &AppState, change: Change) -> HostResult<ProjectsRoot> {
+    let _order = state.folder_lock.lock().await;
+    let paths = {
+        let _guard = state.state_lock.lock().await;
+        let mut paths = folders::read(&storage::read_document(&state.paths.state_file)?);
+        folders::apply(&mut paths, change)?;
+        storage::merge_document(&state.paths.state_file, folders::patch(&paths))?;
+        paths
+    };
+    Ok(ProjectsRoot {
+        folders: folders::describe(&paths),
+        broker: state.broker.configure(&paths).await,
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn projects_root_get(state: State<'_, AppState>) -> HostResult<ProjectsRoot> {
-    let root = read_projects_root(&state).await;
-    Ok(projects_root_answer(&state, root).await)
+    let _order = state.folder_lock.lock().await;
+    let paths = read_folders(&state).await?;
+    Ok(ProjectsRoot {
+        folders: folders::describe(&paths),
+        // Recheck availability when opening Settings, including a drive
+        // which was offline when the desktop app started.
+        broker: state.broker.configure(&paths).await,
+    })
 }
 
-/// Authorize a folder through the native picker and start the broker on it.
-///
-/// Takes no path argument on purpose (Design 11): the webview cannot name the
-/// folder Studio will write into, any more than it can name a project's path.
-///
-/// A picker that succeeds but a broker that cannot bind is **not** an error
-/// here: the folder is genuinely authorized, and the honest report is an
-/// authorized root with a broker that says why it is off.
 #[tauri::command]
 pub(crate) async fn projects_root_set(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> HostResult<ProjectsRoot> {
-    let path = pick_folder(&app, "Choose the folder Studio may create projects in").await?;
-    let root = path.display().to_string();
-
-    write_projects_root(&state, Some(root.clone())).await?;
-    if let Err(error) = state.broker.start(&path).await {
-        return Ok(ProjectsRoot {
-            name: Some(folder_name(&path)),
-            root: Some(root),
-            broker: BrokerStatus::stopped_because(error.message),
-        });
-    }
-    Ok(projects_root_answer(&state, Some(root)).await)
+    let path = pick_folder(&app, "Add a folder for new WSync projects").await?;
+    change_folders(&state, Change::Add(path)).await
 }
 
-/// Withdraw authorization: the broker stops and the port is released.
 #[tauri::command]
-pub(crate) async fn projects_root_clear(state: State<'_, AppState>) -> HostResult<ProjectsRoot> {
-    write_projects_root(&state, None).await?;
-    // The reason becomes the Settings status line, so it says what to do next
-    // rather than what just happened.
-    state.broker.stop("authorize a folder").await;
-    Ok(projects_root_answer(&state, None).await)
+pub(crate) async fn projects_root_remove(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> HostResult<ProjectsRoot> {
+    change_folders(&state, Change::Remove(folder_id)).await
 }
 
-/// Reveal the authorized folder in the OS file manager.
-///
-/// Deliberately argument-free: it can only ever open the folder the user
-/// authorized through the picker, so there is no path for a view to supply and
-/// nothing to validate beyond "is one authorized".
 #[tauri::command]
-pub(crate) async fn projects_root_reveal(state: State<'_, AppState>) -> HostResult<()> {
-    let root = read_projects_root(&state)
-        .await
-        .ok_or_else(|| HostError::unavailable("no projects folder is authorized"))?;
-    let path = PathBuf::from(&root);
-    if !path.is_dir() {
-        return Err(HostError::io(format!("{root} is no longer a folder")));
-    }
-    reveal(&path)
+pub(crate) async fn projects_root_default(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> HostResult<ProjectsRoot> {
+    change_folders(&state, Change::MakeDefault(folder_id)).await
 }
 
-/// Hand a directory to the OS file manager.
-///
-/// Shared by the two argument-free reveals, and deliberately not generalized
-/// beyond them: both callers name a directory the host itself resolved, so
-/// there is no webview-supplied path anywhere near this.
+#[tauri::command]
+pub(crate) async fn projects_root_reveal(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> HostResult<()> {
+    let paths = read_folders(&state).await?;
+    let path = &paths[folders::find(&paths, &folder_id)?];
+    if !folders::available(path) {
+        return Err(HostError::unavailable("This folder is unavailable."));
+    }
+    reveal(path)
+}
+
+/// Both callers resolve the directory on the host.
 fn reveal(path: &std::path::Path) -> HostResult<()> {
     let (program, args): (&str, Vec<&std::ffi::OsStr>) = if cfg!(target_os = "macos") {
         ("open", vec![path.as_os_str()])
@@ -289,29 +288,10 @@ pub(crate) async fn restore_broker(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let Some(root) = read_projects_root(&state).await else {
-        return;
-    };
-    let _ = state.broker.start(std::path::Path::new(&root)).await;
-}
-
-async fn read_projects_root(state: &AppState) -> Option<String> {
-    let _guard = state.state_lock.lock().await;
-    storage::read_value(&state.paths.state_file, Some("projectsRoot"))
-        .ok()?
-        .as_str()
-        .map(str::to_string)
-        .filter(|root| !root.trim().is_empty())
-}
-
-async fn write_projects_root(state: &AppState, root: Option<String>) -> HostResult<()> {
-    let _guard = state.state_lock.lock().await;
-    let mut patch = Map::new();
-    patch.insert(
-        "projectsRoot".into(),
-        root.map(Value::String).unwrap_or(Value::Null),
-    );
-    storage::merge_document(&state.paths.state_file, patch).map(|_| ())
+    let _order = state.folder_lock.lock().await;
+    if let Ok(paths) = read_folders(&state).await {
+        state.broker.configure(&paths).await;
+    }
 }
 
 // --------------------------------------------------------- daemon lifecycle --
@@ -538,8 +518,7 @@ pub(crate) async fn plugin_status(
 
 /// Reveal the Roblox plugins folder in the OS file manager.
 ///
-/// Argument-free for the same reason `projects_root_reveal` is: there is
-/// exactly one folder it can ever open, and it is not one the webview names.
+/// This opens only the host-resolved plugins directory.
 /// Creating it when it is missing is deliberate — it is where the next install
 /// writes anyway, and a button that fails on a fresh machine is a worse answer
 /// than an empty folder.

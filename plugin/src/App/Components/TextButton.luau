@@ -23,15 +23,21 @@ local Children = Fusion.Children
 local COMPONENT_ONLY_PROPS = {
 	"Activated",
 	"Solid",
+	"SolidColor",
+	"Enabled",
 }
 
 type Props = {
 	Activated: (() -> ())?,
 	Solid: Fusion.CanBeState<boolean>?,
+	SolidColor: Fusion.CanBeState<Color3>?,
+	Enabled: Fusion.CanBeState<boolean>?,
 	[any]: any,
 }
 
 return function(props: Props): TextButton
+	local enabled = if props.Enabled == nil then true else props.Enabled
+	local solidColor = props.SolidColor or Theme.Colors.Brand
 	local isHovered = Value(false)
 	local isPressed = Value(false)
 
@@ -42,7 +48,7 @@ return function(props: Props): TextButton
 
 	local color = animate(
 		Computed(function(use)
-			return use(props.Solid) and use(Theme.Colors.Brand) or use(Theme.Colors.Background)
+			return use(enabled) and use(props.Solid) and use(solidColor) or use(Theme.Colors.ActiveBackground)
 		end),
 		state
 	)
@@ -50,19 +56,24 @@ return function(props: Props): TextButton
 	local size = props.Size
 		or Computed(function(use)
 			local text = use(props.Text)
-			local size = getTextSize(text)
+			local size = getTextSize(text, Theme.TextSize.Medium, Theme.Fonts.Enums.Bold)
 
-			return UDim2.fromOffset(size.X + 22, Theme.CompSizeY.Large)
+			return UDim2.fromOffset(math.max(40, size.X + 26), Theme.CompSizeY.Large)
 		end)
 
 	return Hydrate(New "TextButton" {
 		Text = "Button",
-		FontFace = Theme.Fonts.Regular,
+		FontFace = Theme.Fonts.Medium,
 		AutoButtonColor = false,
-		TextSize = Theme.TextSize.Large,
+		Active = enabled,
+		Selectable = enabled,
+		TextSize = Theme.TextSize.Medium,
 		Size = size,
 		BackgroundColor3 = color,
 		TextColor3 = Computed(function(use)
+			if not use(enabled) then
+				return use(Theme.Colors.TextDimmed)
+			end
 			return use(props.Solid) and use(Theme.Colors.TextBranded) or use(Theme.Colors.Text)
 		end),
 		[OnEvent "InputBegan"] = function(input)
@@ -80,12 +91,16 @@ return function(props: Props): TextButton
 			end
 		end,
 		[OnEvent "Activated"] = function()
-			if props.Activated then
+			if Fusion.peek(enabled) and props.Activated then
 				props.Activated()
 			end
 		end,
 		[Children] = {
-			Border {},
+			Border {
+				Transparency = Computed(function(use)
+					return if use(props.Solid) then 1 else 0
+				end),
+			},
 		},
 	})(stripProps(props, COMPONENT_ONLY_PROPS))
 end

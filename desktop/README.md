@@ -34,7 +34,7 @@ desktop/
       diff.js           the line differ and the property-table diff
       last-edited.js    bounded per-project path → last-change ledger
       docs.js           renders docs/client-commands.generated.json
-      settings.js       appearance, projects folder, secrets, plugin, about
+      settings.js       appearance, project folders, secrets, plugin, about
       review.js         the disk review — banner + picker (Design §7.0)
       staging.js        the two-pane staging list both reviews render with
       overwrite.js      the two-step divergence modal (Design §7.3, full scope)
@@ -445,6 +445,8 @@ privileged operation is a named Rust command in `src/commands.rs`:
 | `app_info` | real |
 | `state_get` / `state_set` | real — atomic writes to `<data dir>/WSync/state.json` |
 | `pick_project_folder` | real — native dialog, canonicalized, dir-checked |
+| `projects_root_get` / `projects_root_set` | list available and offline destinations or add one using the native picker |
+| `projects_root_default` / `projects_root_reveal` / `projects_root_remove` | select a default, open an authorized folder, or remove it from the list by ID |
 | `daemon_start` | real — spawns the sidecar, holds the handle, starts the heartbeat |
 | `daemon_stop` | real — `/stop` with boot id + token, grace period, kill as fallback |
 | `daemon_status` | real — registry record reconciled against a live `/hello` |
@@ -492,7 +494,7 @@ Real:
 
 - adding a project through the native picker; the registry (persisted); search,
   filters, selection, two-click removal
-- the appearance engine end to end; the projects-folder authorization; the docs
+- the appearance engine end to end; project folder selection and authorization; the docs
   view against a generated registry
 - **daemon lifecycle** — serve/stop, adoption of an already-running daemon,
   per-project heartbeat, kill-on-app-exit, and `daemon:up`/`daemon:down`

@@ -90,9 +90,9 @@ local function Button(props: ButtonProps): TextButton
 
 	return Hydrate(New "TextButton" {
 		Size = UDim2.fromScale(1, 1),
-		FontFace = Theme.Fonts.Regular,
+		FontFace = Theme.Fonts.Medium,
 		AutoButtonColor = false,
-		TextSize = Theme.TextSize.Large,
+		TextSize = Theme.TextSize.Medium,
 		BackgroundColor3 = color,
 		TextColor3 = Computed(function(use)
 			return use(props.IsSelected) and use(Theme.Colors.TextBranded) or use(Theme.Colors.Text)
@@ -147,6 +147,7 @@ return function(props: Props): Frame
 			},
 			ForValues(props.Options, function(_, option)
 				return Button {
+					LayoutOrder = table.find(props.Options, option),
 					Text = option,
 					IsSelected = Computed(function(use)
 						return use(value) == option

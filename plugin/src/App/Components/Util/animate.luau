@@ -19,16 +19,13 @@ return function(
 			local goal = use(goal)
 			local state = use(state)
 
-			local isDark = use(Theme.IsDark)
-			local h, s, v = goal:ToHSV()
-
+			local dark = use(Theme.IsDark)
 			if state == Enum.GuiState.Hover then
-				return Color3.fromHSV(h, s, v * (isDark and 1.3 or 0.9))
+				return goal:Lerp(if dark then Color3.new(1, 1, 1) else Color3.new(), 0.08)
 			elseif state == Enum.GuiState.Press then
-				return Color3.fromHSV(h, s, v * (isDark and 1.5 or 0.8))
-			else
-				return goal
+				return goal:Lerp(Color3.new(), if dark then 0.22 else 0.14)
 			end
+			return goal
 		end),
 		speed or Theme.SpringSpeed,
 		damping or Theme.SpringDamping

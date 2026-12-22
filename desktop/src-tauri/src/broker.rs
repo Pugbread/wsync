@@ -22,8 +22,8 @@
 //! Design 11 is explicit: Studio-triggered creation "never accepts a filesystem
 //! path from Studio". So the request carries Roblox metadata only, the slug is
 //! **derived here**, and a request that so much as mentions a path-shaped field
-//! is refused rather than sanitized — a client that thinks it can choose the
-//! directory should learn that it cannot, not have its choice silently dropped.
+//! is refused rather than sanitized. Studio can echo a folder ID from /hello,
+//! never a path. A missing ID from a legacy plugin uses the desktop default.
 //!
 //! Everything the broker writes lands as **exactly one direct child** of the
 //! authorized folder:
@@ -89,7 +89,7 @@ use tokio::{
 
 use crate::{
     error::{HostError, HostResult},
-    storage,
+    folders, storage,
     templates::{self, ProjectFacts},
 };
 
@@ -304,7 +304,7 @@ impl BrokerEvents for AppHandle {
 
 struct Running {
     port: u16,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -375,20 +375,57 @@ impl Broker {
 
     // ---------------------------------------------------------- lifecycle --
 
-    /// Start listening for `root`, or move an already-running broker to it.
+    /// Single-root entry point for the broker integration harness.
+    #[cfg(test)]
     pub(crate) async fn start(self: &Arc<Self>, root: &Path) -> HostResult<BrokerStatus> {
         self.start_on(root, &BROKER_PORTS).await
     }
 
+    #[cfg(test)]
     async fn start_on(self: &Arc<Self>, root: &Path, ports: &[u16]) -> HostResult<BrokerStatus> {
         let root = authorized_root(root).inspect_err(|error| {
             self.remember_off(format!("Off — {}.", error.message));
         })?;
 
+        self.configure_on(vec![root], ports).await
+    }
+
+    pub(crate) async fn configure(self: &Arc<Self>, paths: &[PathBuf]) -> BrokerStatus {
+        // Retain the configured order. Temporarily losing the default must
+        // never redirect an older plugin to the next drive in the list.
+        if !paths.iter().any(|path| folders::available(path)) {
+            return self
+                .stop(if paths.is_empty() {
+                    "authorize a folder"
+                } else {
+                    "project folders unavailable"
+                })
+                .await;
+        }
+        self.configure_on(paths.to_vec(), &BROKER_PORTS)
+            .await
+            .unwrap_or_else(|error| BrokerStatus::stopped_because(error.message))
+    }
+
+    async fn configure_on(
+        self: &Arc<Self>,
+        roots: Vec<PathBuf>,
+        ports: &[u16],
+    ) -> HostResult<BrokerStatus> {
+        // Revoke and create are ordered, including requests that were still
+        // awaiting a name lookup when the user removed a destination.
+        let _create = self.create_lock.lock().await;
         let mut guard = self.running.lock().await;
-        if let Some(active) = guard.as_ref() {
-            if active.root == root {
+        if let Some(active) = guard.as_mut() {
+            if active.roots == roots {
                 return Ok(status_of(Some(active), ""));
+            }
+            if ports.contains(&active.port) {
+                active.roots = roots;
+                let status = status_of(Some(active), "");
+                drop(guard);
+                self.events.up(&status);
+                return Ok(status);
             }
             // The authorized folder moved. Tear the old listener down first, so
             // the port is free before we ask for one.
@@ -399,15 +436,10 @@ impl Broker {
             self.remember_off(format!("Off — {}.", error.message));
         })?;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let task = tokio::spawn(accept_loop(
-            Arc::clone(self),
-            listener,
-            root.clone(),
-            shutdown_rx,
-        ));
+        let task = tokio::spawn(accept_loop(Arc::clone(self), listener, shutdown_rx));
         *guard = Some(Running {
             port,
-            root,
+            roots,
             shutdown: Some(shutdown_tx),
             task,
         });
@@ -435,6 +467,7 @@ impl Broker {
     /// Stop listening. Idempotent, and bounded: a broker that will not go away
     /// is aborted rather than allowed to hold the UI.
     pub(crate) async fn stop(&self, reason: &str) -> BrokerStatus {
+        let _create = self.create_lock.lock().await;
         let was_running = {
             let mut guard = self.running.lock().await;
             guard.take()
@@ -462,10 +495,10 @@ impl Broker {
     // ------------------------------------------------------------ requests --
 
     /// One connection: read a request, answer it, hang up.
-    async fn serve_connection(&self, mut stream: TcpStream, root: &Path) {
+    async fn serve_connection(&self, mut stream: TcpStream) {
         stream.set_nodelay(true).ok();
         let reply = match read_request(&mut stream).await {
-            Ok(request) => self.route(request, root).await,
+            Ok(request) => self.route(request).await,
             Err(reply) => reply,
         };
         let _ = stream.write_all(&reply.encode()).await;
@@ -473,7 +506,7 @@ impl Broker {
         let _ = stream.shutdown().await;
     }
 
-    async fn route(&self, request: RawRequest, root: &Path) -> HttpReply {
+    async fn route(&self, request: RawRequest) -> HttpReply {
         // A native client — Studio's HttpService, the CLI, curl — carries no
         // `Origin`. A browser page cannot avoid sending one, so refusing every
         // request that has one closes the cross-site path to a loopback port
@@ -488,9 +521,16 @@ impl Broker {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/hello") => {
                 let games = registered_game_ids(&self.read_registry().await);
-                HttpReply::json(200, hello_document(&games))
+                let roots = self
+                    .running
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|active| active.roots.clone())
+                    .unwrap_or_default();
+                HttpReply::json(200, hello_document(&games, &roots))
             }
-            ("POST", "/projects/init") => self.init(request, root).await,
+            ("POST", "/projects/init") => self.init(request).await,
             ("POST", "/hello") => HttpReply::error(405, "/hello is a GET"),
             ("GET", "/projects/init") => HttpReply::error(405, "/projects/init is a POST"),
             (_, path) => HttpReply::error(
@@ -540,7 +580,7 @@ impl Broker {
         resolved
     }
 
-    async fn init(&self, request: RawRequest, root: &Path) -> HttpReply {
+    async fn init(&self, request: RawRequest) -> HttpReply {
         let parsed = match parse_init(&request.body) {
             Ok(parsed) => parsed,
             Err(reply) => return reply,
@@ -558,7 +598,7 @@ impl Broker {
             self.resolve_game_name(parsed.game_id).await
         };
 
-        match self.create_or_adopt(&parsed, resolved.as_deref(), root).await {
+        match self.create_or_adopt(&parsed, resolved.as_deref()).await {
             Ok(outcome) => HttpReply::json(
                 200,
                 json!({ "ok": true, "slug": outcome.slug, "status": outcome.status }),
@@ -574,12 +614,31 @@ impl Broker {
         &self,
         request: &InitRequest,
         resolved: Option<&str>,
-        root: &Path,
     ) -> Result<InitOutcome, InitError> {
         // Everything from here to the registry write is one critical section:
         // the collision scan is only meaningful if nothing else can create a
         // sibling between the scan and the `create_dir`.
         let _create = self.create_lock.lock().await;
+
+        // Never substitute the default for a removed, stale or forged ID.
+        // The listener may have been reconfigured after accepting this request.
+        let selected = {
+            let running = self.running.lock().await;
+            running
+                .as_ref()
+                .and_then(|active| match &request.folder_id {
+                    Some(id) => active.roots.iter().find(|path| folders::id(path) == *id),
+                    None => active.roots.first(),
+                })
+                .cloned()
+        }
+        .ok_or_else(|| {
+            InitError::new(
+                409,
+                "Project folders changed. Refresh and choose a folder again.",
+            )
+        })?;
+        let root = selected.as_path();
 
         // 1. The same click, retried. Answer exactly what it was answered
         //    before — and re-serve, because the reason it retried may be that
@@ -599,6 +658,18 @@ impl Broker {
             return Ok(outcome);
         }
 
+        if request.existing_only {
+            return Err(InitError::new(
+                409,
+                "That project is no longer registered. Refresh to check again.",
+            ));
+        }
+        if !folders::available(root) {
+            return Err(InitError::new(
+                409,
+                "The selected folder is unavailable. Check WSync Settings and try again.",
+            ));
+        }
         // 3. A new project. The slug is ours; the request never named one.
         let base = derive_slug(name_source(request, resolved), request.game_id);
         let (slug, directory) = choose_directory(root, &base)?;
@@ -723,7 +794,6 @@ impl Broker {
 async fn accept_loop(
     broker: Arc<Broker>,
     listener: TcpListener,
-    root: PathBuf,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let limiter = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
@@ -749,17 +819,12 @@ async fn accept_loop(
         }
 
         let broker = Arc::clone(&broker);
-        let root = root.clone();
         let limiter = Arc::clone(&limiter);
         tokio::spawn(async move {
             let Ok(_permit) = limiter.acquire_owned().await else {
                 return;
             };
-            let _ = time::timeout(
-                CONNECTION_TIMEOUT,
-                broker.serve_connection(stream, &root),
-            )
-            .await;
+            let _ = time::timeout(CONNECTION_TIMEOUT, broker.serve_connection(stream)).await;
         });
     }
 }
@@ -804,7 +869,10 @@ fn status_of(running: Option<&Running>, off_detail: &str) -> BrokerStatus {
         Some(active) => BrokerStatus {
             running: true,
             port: Some(active.port),
-            root: Some(active.root.to_string_lossy().into_owned()),
+            root: active
+                .roots
+                .first()
+                .map(|path| path.to_string_lossy().into_owned()),
             detail: format!("Ready on port {}.", active.port),
         },
         None => BrokerStatus::off(if off_detail.is_empty() {
@@ -822,15 +890,21 @@ fn no_root_detail() -> &'static str {
 /// The `/hello` document, exactly as pinned, plus the additive `games` list.
 /// `broker: true` is what lets the plugin tell this apart from a daemon on a
 /// neighbouring port; `games` names the GameIds of registered projects so the
-/// plugin can phrase the no-daemon flow as "Serve Project" instead of a
+/// plugin can phrase the no-daemon flow as "Open project" instead of a
 /// create offer — `/projects/init` for one of these adopts and serves the
 /// existing project (the existing-gameId rule) rather than creating anything.
-fn hello_document(games: &[u64]) -> Value {
+fn hello_document(games: &[u64], roots: &[PathBuf]) -> Value {
+    let folders: Vec<_> = folders::describe(roots).into_iter()
+        .enumerate()
+        .filter(|(_, folder)| folder.available)
+        .map(|(index, folder)| json!({ "id": folder.id, "name": folder.name, "isDefault": index == 0 }))
+        .collect();
     json!({
         "broker": true,
         "projectInit": true,
         "version": env!("CARGO_PKG_VERSION"),
         "games": games,
+        "folders": folders,
     })
 }
 
@@ -868,6 +942,7 @@ fn registered_game_ids(document: &Map<String, Value>) -> Vec<u64> {
 /// Canonicalizing here is what makes every later check meaningful: the root is
 /// symlink-free by construction, so "is the target still under the root" is a
 /// prefix comparison rather than a walk.
+#[cfg(test)]
 fn authorized_root(root: &Path) -> HostResult<PathBuf> {
     let canonical = fs::canonicalize(root).map_err(|error| {
         HostError::io(format!(
@@ -898,6 +973,10 @@ fn authorized_root(root: &Path) -> HostResult<PathBuf> {
 #[serde(rename_all = "camelCase")]
 struct InitRequest {
     request_id: String,
+    #[serde(default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    existing_only: bool,
     game_id: u64,
     #[serde(default)]
     place_id: Option<u64>,
@@ -975,8 +1054,22 @@ fn parse_init(body: &[u8]) -> Result<InitRequest, HttpReply> {
         ));
     }
 
+    if let Some(value) = fields.get("folderId") {
+        if !value
+            .as_str()
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(HttpReply::error(
+                400,
+                "folderId must be an ID advertised by WSync",
+            ));
+        }
+    }
     let request: InitRequest = serde_json::from_value(raw).map_err(|error| {
-        HttpReply::error(400, format!("the body is not a project-init request: {error}"))
+        HttpReply::error(
+            400,
+            format!("the body is not a project-init request: {error}"),
+        )
     })?;
 
     let id = request.request_id.trim();
@@ -1482,6 +1575,20 @@ async fn read_request(stream: &mut TcpStream) -> Result<RawRequest, HttpReply> {
             return Err(HttpReply::error(505, "the broker speaks HTTP/1.1"));
         }
     }
+    // Some native HTTP clients send an absolute URL instead of just the
+    // path. Only accept one addressed to this listener on localhost.
+    let target = if target.starts_with("http://") {
+        let port = stream
+            .local_addr()
+            .map_err(|_| HttpReply::error(400, "could not verify the local port"))?
+            .port();
+        target
+            .strip_prefix(&format!("http://localhost:{port}"))
+            .filter(|path| path.starts_with('/'))
+            .ok_or_else(|| HttpReply::error(400, "expected a URL for this localhost port"))?
+    } else {
+        target
+    };
     let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
 
     let mut content_length: Option<usize> = None;
@@ -1900,6 +2007,216 @@ mod tests {
                 .status,
             404
         );
+    }
+
+    #[tokio::test]
+    async fn absolute_localhost_targets_use_only_the_listening_port() {
+        let harness = Harness::new();
+        let port = harness.start().await;
+        let timeout = Duration::from_secs(3);
+        let base = format!("http://localhost:{port}");
+        let hello = crate::loopback::get(port, &format!("{base}/hello"), timeout)
+            .await
+            .unwrap();
+        assert_eq!(hello.status, 200);
+        assert_eq!(hello.json().unwrap()["projectInit"], true);
+
+        let body = init_body("abcdef12", 77, "Local Project");
+        for other in [
+            format!("http://localhost:{}", port.wrapping_add(1)),
+            format!("http://localhost.example:{port}"),
+            format!("{base}@example.test"),
+            format!("{base}0"),
+        ] {
+            let target = format!("{other}/projects/init");
+            let reply = crate::loopback::post_json(port, &target, &body, timeout)
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 400, "{target}");
+        }
+        assert!(harness.projects().is_empty());
+        let target = format!("{base}/projects/init");
+        let reply = crate::loopback::post_json(port, &target, &body, timeout)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(harness.projects().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_folders_route_new_projects_by_id_and_existing_games_by_registry() {
+        let harness = Harness::new();
+        let port = harness.start().await;
+        let second = harness.root.join("Team-Projects");
+        fs::create_dir(&second).unwrap();
+        let roots = vec![harness.root.clone(), second.clone()];
+        harness
+            .broker
+            .configure_on(roots.clone(), &[port])
+            .await
+            .unwrap();
+        let hello = crate::loopback::get(port, "/hello", Duration::from_secs(3))
+            .await
+            .unwrap()
+            .json()
+            .unwrap();
+        let first_id = folders::id(&harness.root);
+        let second_id = folders::id(&second);
+        assert_eq!(
+            hello["folders"],
+            json!([
+                { "id":first_id, "name":"Projects", "isDefault":true },
+                { "id":second_id, "name":"Team-Projects", "isDefault":false },
+            ])
+        );
+        assert!(!hello.to_string().contains(harness.base.to_str().unwrap()));
+
+        let mut selected = init_body("a1b2c3d4", 512, "New Game");
+        selected["folderId"] = json!(second_id);
+        let response = post(port, selected.clone()).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json().unwrap()["status"], "created");
+        assert!(second.join("new-game/default.project.json").is_file());
+        assert!(!harness.root.join("new-game").exists());
+        assert_eq!(
+            harness.projects()[0]["path"],
+            json!(second.join("new-game"))
+        );
+        assert_eq!(
+            post(port, selected).await.json().unwrap()["status"],
+            "created"
+        );
+
+        let mut other = init_body("00abcd11", 512, "New Game");
+        other["folderId"] = json!(first_id);
+        assert_eq!(
+            post(port, other).await.json().unwrap()["status"],
+            "existing"
+        );
+        assert_eq!(harness.projects().len(), 1);
+        assert!(!harness.root.join("new-game").exists());
+
+        // An older plugin has no folderId. Changing the default never changes
+        // the meaning of an ID a newer plugin already selected.
+        harness
+            .broker
+            .configure_on(vec![second.clone(), harness.root.clone()], &[port])
+            .await
+            .unwrap();
+        assert_eq!(
+            post(port, init_body("00abcd12", 514, "Old Plugin"))
+                .await
+                .status,
+            200
+        );
+        assert!(second.join("old-plugin/default.project.json").is_file());
+        let mut first = init_body("00abcd13", 515, "Explicit");
+        first["folderId"] = json!(first_id);
+        assert_eq!(post(port, first).await.status, 200);
+        assert!(harness.root.join("explicit/default.project.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn removed_or_invalid_destinations_never_fall_back_and_serve_never_creates() {
+        let harness = Harness::new();
+        let port = harness.start().await;
+        let second = harness.base.join("Alternate");
+        fs::create_dir(&second).unwrap();
+        harness
+            .broker
+            .configure_on(vec![harness.root.clone(), second.clone()], &[port])
+            .await
+            .unwrap();
+        let mut stale = init_body("acbd0001", 55, "Lost");
+        stale["folderId"] = json!(folders::id(&second));
+        harness
+            .broker
+            .configure_on(vec![harness.root.clone()], &[port])
+            .await
+            .unwrap();
+        assert_eq!(post(port, stale).await.status, 409);
+        for id in [
+            json!(null),
+            json!(4),
+            json!(["path"]),
+            json!("../other"),
+            json!(""),
+        ] {
+            let mut body = init_body("acbd0002", 55, "Lost");
+            body["folderId"] = id;
+            assert_eq!(post(port, body).await.status, 400);
+        }
+        let mut known = init_body("acbd0003", 55, "Lost");
+        known["existingOnly"] = json!(true);
+        assert_eq!(post(port, known).await.status, 409);
+        assert!(harness.projects().is_empty());
+        assert!(fs::read_dir(&second).unwrap().next().is_none());
+        assert!(fs::read_dir(&harness.root).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_default_is_not_silently_replaced_and_can_return() {
+        let harness = Harness::new();
+        let port = harness.start().await;
+        let missing = harness.base.join("Offline");
+        let roots = vec![missing.clone(), harness.root.clone()];
+        harness.broker.configure_on(roots, &[port]).await.unwrap();
+        let hello = crate::loopback::get(port, "/hello", Duration::from_secs(3))
+            .await
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(
+            hello["folders"],
+            json!([
+                { "id": folders::id(&harness.root), "name":"Projects", "isDefault":false }
+            ])
+        );
+        assert_eq!(
+            post(port, init_body("acbd0004", 57, "Missing"))
+                .await
+                .status,
+            409
+        );
+        assert!(fs::read_dir(&harness.root).unwrap().next().is_none());
+
+        let mut explicit = init_body("acbd0005", 58, "Available");
+        explicit["folderId"] = json!(folders::id(&harness.root));
+        assert_eq!(post(port, explicit).await.status, 200);
+        assert!(harness
+            .root
+            .join("available/default.project.json")
+            .is_file());
+
+        fs::create_dir(&missing).unwrap();
+        assert_eq!(
+            post(port, init_body("acbd0006", 59, "Restored"))
+                .await
+                .status,
+            200
+        );
+        assert!(missing.join("restored/default.project.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_root_does_not_follow_a_symlink_or_publish_its_path() {
+        let harness = Harness::new();
+        let port = harness.start().await;
+        let target = harness.base.join("outside");
+        fs::create_dir(&target).unwrap();
+        fs::remove_dir(&harness.root).unwrap();
+        std::os::unix::fs::symlink(&target, &harness.root).unwrap();
+        let mut body = init_body("1111aaaa", 56, "Wrong");
+        body["folderId"] = json!(folders::id(&harness.root));
+        assert_eq!(post(port, body).await.status, 409);
+        let hello = crate::loopback::get(port, "/hello", Duration::from_secs(3))
+            .await
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(hello["folders"], json!([]));
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
     }
 
     #[tokio::test]
@@ -2453,18 +2770,20 @@ mod tests {
 
         // Hand-rolled, because the point is a header the loopback client will
         // never send: a page on some site POSTing at the loopback port.
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let body = init_body("abcdabcd", 5, "From A Website").to_string();
-        let request = format!(
-            "POST /projects/init HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).await.unwrap();
+        for base in [String::new(), format!("http://localhost:{port}")] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = format!(
+                "POST {base}/projects/init HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: https://evil.example\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
 
-        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+            assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        }
         assert!(harness.projects().is_empty());
         assert!(fs::read_dir(&harness.root).unwrap().next().is_none());
     }

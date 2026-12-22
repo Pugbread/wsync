@@ -1705,3 +1705,40 @@ code, kbd, .mono { font-family: var(--mono); font-size: 0.92em; }
     transition-duration: 1ms !important;
   }
 }
+
+/* Native folder grants. Keep paths readable without pushing the actions out
+ * of the Settings pane, even with a long user name or a narrow window. */
+.sync-folders { container-type: inline-size; }
+.sync-folder {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--border);
+}
+.sync-folder-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: var(--radius);
+}
+.sync-folder-title, .sync-folder-bar, .sync-folder-status { display: flex; gap: 8px; align-items: center; }
+.sync-folder-title { flex-wrap: wrap; gap: 4px 7px; }
+.sync-folder-title strong { font-weight: 600; overflow-wrap: anywhere; }
+.sync-folder-title .chip:not(.chip-warn) { color: var(--accent); background: var(--accent-soft); }
+.sync-folder-path { color: var(--muted); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; margin-top: 3px; }
+.sync-folder-bar { justify-content: space-between; flex-wrap: wrap; padding-top: 12px; }
+.sync-folder-status { color: var(--muted); font-size: 12px; }
+.sync-folder-status[data-ready="true"]::before {
+  content: ""; display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok);
+}
+.sync-folder .row-actions { flex-wrap: wrap; gap: 6px; }
+.sync-folder .row-actions .btn:last-child:hover { color: var(--danger); background: var(--danger-soft); }
+@container (max-width: 580px) {
+  .sync-folder { grid-template-columns: 34px minmax(0, 1fr); }
+  .sync-folder .row-actions { grid-column: 2; }
+}

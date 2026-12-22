@@ -1020,6 +1020,14 @@ impl DaemonRegistry {
 
     // ------------------------------------------------------------- helpers --
 
+    /// A broker can serve a place before the webview receives events. Supply
+    /// only the IDs at boot, then let the usual status check verify each one.
+    pub(crate) async fn tracked_project_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.entries.lock().await.keys().cloned().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(crate) async fn session_of(&self, project_id: &str) -> Option<DaemonSession> {
         self.entries
             .lock()
@@ -2160,6 +2168,7 @@ mod tests {
             .await
             .expect("the mock daemon should start");
         assert!(session.ok && session.managed && !session.already_running);
+        assert_eq!(registry.tracked_project_ids().await, ["p_test"]);
         assert!(session.port >= 7978, "port {} is outside the range", session.port);
         assert_eq!(session.base, format!("http://127.0.0.1:{}", session.port));
         assert_eq!(events.up_count(), 1);
@@ -2203,6 +2212,7 @@ mod tests {
         let report = registry.stop("p_test").await.unwrap();
         assert_eq!(report.outcome, StopOutcome::Graceful);
         assert!(registry.session_of("p_test").await.is_none());
+        assert!(registry.tracked_project_ids().await.is_empty());
         assert_eq!(
             events.down_reasons(),
             vec!["stopped"],

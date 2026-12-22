@@ -72,36 +72,20 @@ async function call(command, args) {
   }
 }
 
-/**
- * Subscribe to an event the Rust host emits (`daemon:up`, `daemon:down`).
- *
- * Returns an unsubscribe function that is safe to call before the listener has
- * finished registering, and a no-op outside Tauri — a view can wire this up
- * unconditionally.
- */
-export function onHostEvent(name, handler) {
-  if (typeof events?.listen !== "function") return () => {};
-  let unlisten = null;
-  let cancelled = false;
-  events
-    .listen(name, (event) => {
+/** Await registration before reading the startup snapshot. */
+export async function onHostEvent(name, handler) {
+  if (typeof events?.listen !== "function") return;
+  try {
+    return await events.listen(name, (event) => {
       try {
         handler(event.payload);
       } catch (error) {
         console.error(`host event handler for ${name} failed`, error);
       }
-    })
-    .then((stop) => {
-      if (cancelled) stop();
-      else unlisten = stop;
-    })
-    .catch((error) => console.error(`could not listen for ${name}`, error));
-
-  return () => {
-    cancelled = true;
-    unlisten?.();
-    unlisten = null;
-  };
+    });
+  } catch (error) {
+    console.error(`could not listen for ${name}`, error);
+  }
 }
 
 export const host = {
@@ -117,17 +101,12 @@ export const host = {
   /** Native folder picker — the only way a path enters the app (Design 11). */
   pickProjectFolder: () => call("pick_project_folder"),
 
-  // --- Projects folder + broker (Design 8.4).
-  //
-  // Authorizing a folder is a host operation, not a preference: the broker
-  // listens exactly while one is authorized, so the same call that persists the
-  // root starts the listener, and clearing it stops one. None of these takes a
-  // path — the picker is the only source, in Rust.
+  // Only the native picker grants a path. Subsequent operations use an ID.
   projectsRootGet: () => call("projects_root_get"),
   projectsRootSet: () => call("projects_root_set"),
-  projectsRootClear: () => call("projects_root_clear"),
-  /** Reveal the authorized folder in the OS file manager. No arguments by design. */
-  projectsRootReveal: () => call("projects_root_reveal"),
+  projectsRootRemove: (folderId) => call("projects_root_remove", { folderId }),
+  projectsRootDefault: (folderId) => call("projects_root_default", { folderId }),
+  projectsRootReveal: (folderId) => call("projects_root_reveal", { folderId }),
   /** `{running, port, root, detail}` — what the Settings status line reads. */
   brokerStatus: () => call("broker_status"),
 

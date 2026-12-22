@@ -21,11 +21,13 @@ local WSync = {
 	Types = ref("Types"),
 	Log = ref("Log"),
 	Config = ref("Config"),
+	Broker = ref("Broker"),
 	SyncScope = ref("SyncScope"),
 	Util = ref("Util"),
 	Lib = {
 		Dom = { __module = "Dom", SourceWrites = ref("SourceWrites") },
 		Base64 = ref("Base64"),
+		MsgPack = ref("MsgPack"),
 		Sha256 = ref("Sha256"),
 	},
 	Remote = {
@@ -39,7 +41,6 @@ local WSync = {
 	Helpers = { equals = ref("equals"), generateRef = ref("generateRef") },
 	Place = ref("SocketPlace"),
 	Packages = { Signal = ref("Signal"), Promise = ref("Promise") },
-	Transport = { Hex = ref("Hex"), Inbox = ref("Inbox"), Error = ref("TransportError"), Http = ref("Http") },
 }
 
 local core = {
@@ -79,7 +80,23 @@ local realDom = {
 local divergence = scriptFor({ Processor = processor, Meta = core.Meta })
 divergence.Protocol = ref("DivergenceProtocol")
 
+local discovery = scriptFor(WSync)
+discovery.Policy = ref("DiscoveryPolicy")
+local transport = scriptFor(WSync)
+transport.__module = "Transport"
+transport.Hex = ref("Hex")
+transport.Inbox = ref("Inbox")
+transport.Error = ref("TransportError")
+transport.Http = ref("Http")
+transport.WebSocket = ref("WebSocket")
+transport.LongPoll = ref("LongPoll")
+WSync.Transport = transport
+
 local SCRIPTS = {
+	Discovery = discovery,
+	Transport = transport,
+	Http = scriptFor(transport),
+	LongPoll = scriptFor(transport),
 	Divergence = divergence,
 	RealDom = realDom,
 	DomDescriptor = scriptFor(realDom),
@@ -97,7 +114,6 @@ Fakes.Promise = {}
 local STUBS = {
 	Remote = { onTransportDisconnect = function() end },
 	SocketPlace = { Name = "Scratch" },
-	Http = {},
 	Promise = Fakes.Promise,
 	Types = {},
 	Log = Fakes.Log,

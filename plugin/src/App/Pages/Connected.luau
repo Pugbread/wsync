@@ -1,228 +1,147 @@
 local WSync = script:FindFirstAncestor("WSync")
-local App = WSync.App
-local Widgets = App.Widgets
-local Components = App.Components
-
 local Fusion = require(WSync.Packages.Fusion)
-
-local Types = require(WSync.Types)
 local SyncScope = require(WSync.SyncScope)
-local Assets = require(App.Assets)
-local Theme = require(App.Theme)
+local Theme = require(WSync.App.Theme)
+local Project = require(WSync.App.Widgets.Project)
+local Panel = require(WSync.App.Components.Panel)
 
-local Project = require(Widgets.Project)
-local TextButton = require(Components.TextButton)
-local IconButton = require(Components.IconButton)
-local Container = require(Components.Container)
-local Padding = require(Components.Padding)
-local Text = require(Components.Text)
-local List = require(Components.List)
-local Box = require(Components.Box)
+local Value, Observer, Computed, peek = Fusion.Value, Fusion.Observer, Fusion.Computed, Fusion.peek
+local colors = Theme.Colors
 
-local Value = Fusion.Value
-local Observer = Fusion.Observer
-local Computed = Fusion.Computed
-local Children = Fusion.Children
-local Cleanup = Fusion.Cleanup
-local peek = Fusion.peek
-
--- The passive disk-review line (Design §7.0): amber, matching the warn accent
--- rather than the error red — informational, never blocking
-local REVIEW_COLOR = Color3.fromRGB(235, 175, 70)
-
--- The "[ROJO IDENTIFIED]" line (Rojo's own red)
-local ROJO_COLOR = Color3.fromRGB(225, 56, 53)
-
-type Props = {
-	App: { [string]: any },
-	Project: Fusion.Value<Types.Project>,
-}
-
-return function(props: Props): { Instance }
-	local syncedText = Value("just now")
-	local projectWidget = Value(nil)
-
-	local function updateSyncedText()
-		return task.spawn(function()
-			while true do
-				local elapsed = os.time() - peek(props.App.lastSync)
-				local interval = 1
-				local text
-
-				if elapsed < 1 then
-					text = "just now"
-				elseif elapsed < 60 then
-					text = math.floor(elapsed) .. "s ago"
-				elseif elapsed < 3600 then
-					interval = 60
-					text = elapsed // interval .. "m ago"
-				elseif elapsed < 86400 then
-					interval = 3600
-					text = elapsed // interval .. "h ago"
-				else
-					interval = 86400
-					text = elapsed // interval .. "d ago"
-				end
-
-				syncedText:set(text)
-				task.wait(interval)
-			end
-		end)
+-- Refresh only when the displayed age changes. A new sync resets the timer
+-- immediately, even after the page has been open for hours.
+local function elapsed(seconds)
+	if seconds < 2 then
+		return "Just now", 2 - seconds
+	elseif seconds < 60 then
+		return seconds .. "s ago", 1
+	elseif seconds < 3600 then
+		return seconds // 60 .. "m ago", 60 - seconds % 60
+	elseif seconds < 86400 then
+		return seconds // 3600 .. "h ago", 3600 - seconds % 3600
 	end
+	return seconds // 86400 .. "d ago", 86400 - seconds % 86400
+end
 
-	local thread = updateSyncedText()
-	local disconnect = Observer(props.App.lastSync):onChange(function()
-		task.cancel(thread)
-		thread = updateSyncedText()
+return function(props): Frame
+	local app = props.App
+	local rojo = SyncScope.isRojo()
+	local age = Value("Just now")
+	local timer
+	local function tickAge()
+		local text, delay = elapsed(math.max(0, os.time() - peek(app.lastSync)))
+		age:set(text)
+		timer = task.delay(delay, tickAge)
+	end
+	tickAge()
+	local stopWatching = Observer(app.lastSync):onChange(function()
+		task.cancel(timer)
+		tickAge()
 	end)
 
-	return {
-		List {},
-		Box {
-			LayoutOrder = 1,
-			Size = UDim2.new(1, 0, 0, Theme.CompSizeY.Large * 1.5),
-			[Children] = {
-				Padding {},
-				Text {
-					Size = UDim2.fromScale(0.8, 0.6),
-					Text = Computed(function(use)
-						return use(props.Project).name
-					end),
-					Font = Theme.Fonts.Bold,
-					Scaled = true,
-				},
-				Text {
-					Position = UDim2.fromScale(0, 0.6),
-					Size = UDim2.fromScale(0.8, 0.4),
-					-- Address line doubles as the transport status readout
-					-- (reconnect backoff countdown, Design §9.4)
-					Text = Computed(function(use)
-						return use(props.App.transportStatus) or `{props.App.host}:{props.App.port}`
-					end),
-					TextSize = Theme.TextSize.Small,
-					Font = Theme.Fonts.Mono,
-					Scaled = true,
-				},
-				Text {
-					AnchorPoint = Vector2.new(1, 0.5),
-					Position = UDim2.new(1, -2, 0.5, 0),
-					Text = Computed(function(use)
-						local lastSyncKind = use(props.App.lastSyncKind)
-						local action = ""
+	local projectWidget = Value(nil)
+	local function closeDetails()
+		local widget = peek(projectWidget)
+		if widget then
+			projectWidget:set(nil)
+			widget:Destroy()
+		end
+	end
+	local function toggleDetails()
+		if peek(projectWidget) then
+			closeDetails()
+		else
+			projectWidget:set(Project { App = app, Project = props.Project, Closed = closeDetails })
+		end
+	end
 
-						if lastSyncKind == "Server" then
-							action = "↓"
-						elseif lastSyncKind == "Client" then
-							action = "↑"
-						end
+	local problem = app.transportStatus
+	local review = app.diskReview
+	local direction = Computed(function(use)
+		local kind = use(app.lastSyncKind)
+		if rojo or kind == "Server" then
+			return "Disk → Studio"
+		elseif kind == "Client" then
+			return "Studio → disk"
+		end
+		return "Two-way"
+	end)
 
-						return action .. "<i> Synced\n" .. use(syncedText) .. "</i>"
+	return Panel.page(
+		{
+			Panel.intro(
+				Computed(function(use)
+					if use(problem) then
+						return if use(problem) == "Connection lost" then "Connection lost" else "Reconnecting"
+					end
+					return if rojo then "Connected · Rojo" else "Connected"
+				end),
+				Computed(function(use)
+					return use(props.Project).name
+				end),
+				Computed(function(use)
+					return if use(problem) then use(colors.Warning) else use(colors.Success)
+				end)
+			),
+			Panel.paragraph(
+				Computed(function(use)
+					return use(problem) or ""
+				end),
+				2,
+				{
+					Visible = Computed(function(use)
+						return use(problem) ~= nil and use(problem) ~= "Connection lost"
 					end),
-					RichText = true,
-					Color = Theme.Colors.TextDimmed,
-					TextSize = Theme.TextSize.Small,
-					TextXAlignment = Enum.TextXAlignment.Right,
-					LineHeight = 1.2,
-				},
+					Color = colors.Warning,
+				}
+			),
+			Panel.paragraph("One-way sync. Edit the files on disk. Studio changes won’t sync back.", 3, {
+				Visible = rojo,
+				Color = colors.Warning,
+				Size = Theme.TextSize.Small,
+			}),
+			Panel.paragraph(
+				Computed(function(use)
+					return use(review) or ""
+				end),
+				4,
+				{
+					Visible = Computed(function(use)
+						return use(review) ~= nil
+					end),
+					Color = colors.Warning,
+				}
+			),
+			Panel.details({
+				{ "Last sync", age },
+				{ "Direction", direction },
+				{ "Address", tostring(app.host) .. ":" .. tostring(app.port) },
+			}, 5),
+		},
+		Panel.actions({
+			{
+				Name = "Details",
+				Text = Computed(function(use)
+					return if use(projectWidget) then "Close details" else "Project details"
+				end),
+				Activated = toggleDetails,
 			},
-		},
-		-- Rojo scope: a team's Rojo repository, synced one way like Rojo
-		Text {
-			LayoutOrder = 2,
-			Size = UDim2.fromScale(1, 0),
-			AutomaticSize = Enum.AutomaticSize.Y,
-			Text = "[ROJO IDENTIFIED] one-way · disk → Studio · edit the files, not Studio",
-			Visible = SyncScope.isRojo(),
-			Font = Theme.Fonts.Bold,
-			Color = ROJO_COLOR,
-			TextSize = Theme.TextSize.Small,
-			TextWrapped = true,
-			TextXAlignment = Enum.TextXAlignment.Right,
-		},
-		-- Passive disk-review indicator (Design §7.0, code scope): one amber
-		-- line under the sync ticker while disk changes await review in the
-		-- desktop app. Invisible (and skipped by the list layout) when the
-		-- review set is empty; nothing here blocks or prompts.
-		Text {
-			LayoutOrder = 3,
-			Size = UDim2.fromScale(1, 0),
-			AutomaticSize = Enum.AutomaticSize.Y,
-			Text = Computed(function(use)
-				return use(props.App.diskReview) or ""
-			end),
-			Visible = Computed(function(use)
-				return use(props.App.diskReview) ~= nil
-			end),
-			Color = REVIEW_COLOR,
-			TextSize = Theme.TextSize.Small,
-			TextWrapped = true,
-			TextXAlignment = Enum.TextXAlignment.Right,
-		},
-		Container {
-			LayoutOrder = 4,
-			Size = UDim2.fromScale(1, 0),
-			[Children] = {
-				List {
-					FillDirection = Enum.FillDirection.Horizontal,
-					HorizontalAlignment = Enum.HorizontalAlignment.Right,
-				},
-				TextButton {
-					Text = "Disconnect",
-					LayoutOrder = 2,
-					Solid = true,
-					Activated = function()
-						props.App:disconnect()
-						props.App:home()
-					end,
-				},
-				IconButton {
-					Icon = Assets.Icons.Settings,
-					BackgroundActive = Computed(function(use)
-						return use(props.App.settingsWidget) ~= nil
-					end),
-					Activated = function()
-						props.App:settings()
-					end,
-					LayoutOrder = 1,
-				},
-				IconButton {
-					Icon = Assets.Icons.Info,
-					BackgroundActive = Computed(function(use)
-						return use(projectWidget) ~= nil
-					end),
-					Activated = function()
-						local widget = peek(projectWidget)
-
-						if widget then
-							widget:Destroy()
-							widget = nil
-						else
-							widget = Project {
-								App = props.App,
-								Project = props.Project,
-
-								Closed = function()
-									peek(projectWidget):Destroy()
-									projectWidget:set(nil)
-								end,
-							}
-						end
-
-						projectWidget:set(widget)
-					end,
-					[Cleanup] = function()
-						local widget = peek(projectWidget)
-
-						if widget then
-							widget:Destroy()
-							widget = nil
-						end
-
-						disconnect()
-						task.cancel(thread)
-					end,
-				},
+			{
+				Name = "Disconnect",
+				Text = "Disconnect",
+				Destructive = true,
+				Activated = function()
+					app:disconnect()
+					app:home()
+				end,
 			},
-		},
-	}
+		}),
+		{
+			closeDetails,
+			stopWatching,
+			function()
+				task.cancel(timer)
+			end,
+		}
+	)
 end

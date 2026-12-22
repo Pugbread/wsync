@@ -1,355 +1,227 @@
 local WSync = script:FindFirstAncestor("WSync")
-local App = WSync.App
-local Components = App.Components
-local Util = Components.Util
-
+local Components = WSync.App.Components
 local Fusion = require(WSync.Packages.Fusion)
-
 local Config = require(WSync.Config)
-local GlobalUtil = require(WSync.Util)
-
-local Theme = require(App.Theme)
-local default = require(Util.default)
-local filterHost = require(Util.filterHost)
-local filterPort = require(Util.filterPort)
-local getTextSize = require(Util.getTextSize)
-
+local Theme = require(WSync.App.Theme)
 local Widget = require(Components.Plugin.Widget)
-local ScrollingContainer = require(Components.ScrollingContainer)
-local OptionSelector = require(Components.OptionSelector)
-local Collapsible = require(Components.Collapsible)
-local TextButton = require(Components.TextButton)
+local Panel = require(Components.Panel)
+local Box = require(Components.Box)
 local Container = require(Components.Container)
-local Checkbox = require(Components.Checkbox)
-local Dropdown = require(Components.Dropdown)
-local Padding = require(Components.Padding)
-local Input = require(Components.Input)
 local List = require(Components.List)
 local Text = require(Components.Text)
-local Box = require(Components.Box)
+local TextButton = require(Components.TextButton)
+local Padding = require(Components.Padding)
+local Input = require(Components.Input)
+local Checkbox = require(Components.Checkbox)
+local OptionSelector = require(Components.OptionSelector)
+local filterHost = require(Components.Util.filterHost)
+local filterPort = require(Components.Util.filterPort)
 
-local New = Fusion.New
-local Value = Fusion.Value
-local Hydrate = Fusion.Hydrate
-local Cleanup = Fusion.Cleanup
-local Observer = Fusion.Observer
-local Computed = Fusion.Computed
-local Children = Fusion.Children
-local OnChange = Fusion.OnChange
-local ForValues = Fusion.ForValues
-local ForPairs = Fusion.ForPairs
-local Spring = Fusion.Spring
-local cleanup = Fusion.cleanup
-local peek = Fusion.peek
+local Children, Value, Computed, peek = Fusion.Children, Fusion.Value, Fusion.Computed, Fusion.peek
+local colors = Theme.Colors
+local scopes = { "Global", "Game", "Place" }
+local levels = { "Off", "Error", "Warn", "Info", "Debug", "Trace" }
 
--- Connectivity only (Design §7.0 — the Studio-first ruling): there is one
--- syncing method with no sync settings, so this widget shrank to Host, Port,
--- AutoDiscover, Https and LogLevel. The retired keys still exist in
--- Config.Setting (their values are fixed by SyncScope.resolveRetired), they
--- just have no rows anymore.
-local SETTINGS_DATA: { { Title: string, Settings: { SettingData } } } = {
-	{
-		Title = "Connection",
-		Settings = {
-			{
-				Setting = "Host",
-				Name = "Server Host",
-				Description = "Manual override — the first address discovery probes, so a remote daemon works too",
-				Filter = filterHost,
-				CustomWidth = 0.33,
-			},
-			{
-				Setting = "Port",
-				Name = "Server Port",
-				Description = "Manual override — the port probed together with Server Host",
-				Filter = filterPort,
-				CustomWidth = 70,
-			},
-			{
-				Setting = "AutoDiscover",
-				Name = "Auto Discover",
-				Description = "Also scan localhost 7978–7990 for a matching daemon; disable to probe Host/Port only",
-			},
-			{
-				Setting = "Https",
-				Name = "Use HTTPS",
-				Description = "Use HTTPS (TLS) instead of plain HTTP protocol when connecting to the server",
-			},
-		},
-	},
-	{
-		Title = "Diagnostics",
-		Settings = {
-			{
-				Setting = "LogLevel",
-				Name = "Log Level",
-				Description = "The level of logging you want to see in the output",
-				Options = { "Off", "Error", "Warn", "Info", "Debug", "Trace" },
-			},
-		},
-	},
-}
+local function heading(text, order)
+	return Panel.paragraph(text, order, { Color = colors.Text, Font = Theme.Fonts.Medium, Size = 16 })
+end
 
-local LEVELS = { "Global", "Game", "Place" }
-
-type SettingData = {
-	Setting: Config.Setting,
-	Name: string,
-	Description: string,
-	Options: { string }?,
-	Filter: ((value: string) -> string)?,
-	CustomWidth: number?,
-}
-
-type EntryProps = {
-	Data: SettingData,
-	Level: Fusion.Value<Config.Level>,
-	Binding: Fusion.Value<any>,
-}
-
-local function Entry(props: EntryProps): Frame
-	local valueComponent
-	local setting = props.Data.Setting
-
-	local absoluteSize = Value(Vector2.zero)
-	local placeholder = Value(Config:get(setting))
-
-	local connections = {
-		Config:onChanged(setting, function(value)
-			placeholder:set(value)
-		end),
-		Observer(props.Level):onChange(function()
-			placeholder:set(Config:get(setting))
-		end),
-	}
-
-	if props.Data.Filter then
-		local userInput = false
-
-		table.insert(
-			connections,
-			Observer(props.Binding):onChange(function()
-				local value = peek(props.Binding)
-
-				if not userInput and value == Config:getDefault(setting) then
-					props.Binding:set("")
-				end
-
-				userInput = false
-			end)
-		)
-
-		if peek(props.Binding) == Config:getDefault(setting) then
-			props.Binding:set("")
-		end
-
-		local focused = Value(false)
-
-		valueComponent = Box {
-			Size = props.Data.CustomWidth
-					and math.floor(props.Data.CustomWidth) == props.Data.CustomWidth
-					and UDim2.fromOffset(props.Data.CustomWidth, Theme.CompSizeY.Medium)
-				or UDim2.new(props.Data.CustomWidth or 0.2, 0, 0, Theme.CompSizeY.Medium),
-			BorderColor = Spring(
-				Computed(function(use)
-					if use(focused) then
-						return use(Theme.Colors.Brand)
-					else
-						return use(Theme.Colors.Border)
-					end
-				end),
-				Theme.SpringFastSpeed,
-				Theme.SpringDamping
-			),
-			[Children] = {
-				Input {
-					Size = UDim2.fromScale(1, 1),
-					Text = props.Binding,
-					PlaceholderText = placeholder,
-					Started = function()
-						focused:set(true)
-					end,
-					Changed = function(text)
-						userInput = true
-						props.Binding:set(props.Data.Filter(text))
-					end,
-					Finished = function(text)
-						focused:set(false)
-						text = text ~= "" and text or Config:getDefault(setting)
-
-						props.Binding:set(text)
-						Config:set(setting, text, peek(props.Level))
-					end,
-					[Children] = {
-						Padding {
-							Horizontal = Theme.Padding,
-						},
-					},
-				},
-			},
-		}
-	elseif props.Data.Options then
-		valueComponent = Dropdown {
-			Options = props.Data.Options,
-			Value = props.Binding,
-			Placeholder = placeholder,
-			Selected = function(value)
-				Config:set(setting, value, peek(props.Level))
-			end,
-		}
-	else
-		valueComponent = Checkbox {
-			Value = props.Binding,
-			Placeholder = placeholder,
-			Changed = function(value)
-				Config:set(setting, value, peek(props.Level))
-			end,
-		}
-	end
-
+local function entry(order, title, description, control, width)
 	return Container {
-		ZIndex = props.Data.Options and 2 or 1,
+		Name = title,
+		LayoutOrder = order,
 		Size = UDim2.fromScale(1, 0),
 		[Children] = {
-			New "Frame" {
-				Size = UDim2.new(1, 0, 0, Theme.BorderThickness),
-				BackgroundColor3 = Theme.Colors.Border,
-				BorderSizePixel = 0,
-			},
+			List { Spacing = 4 },
 			Container {
-				Size = UDim2.fromScale(1, 1),
+				LayoutOrder = 1,
+				Size = UDim2.new(1, 0, 0, 34),
+				AutomaticSize = Enum.AutomaticSize.None,
 				[Children] = {
-					Padding {},
 					Text {
-						Text = props.Data.Name,
-						Font = Theme.Fonts.Bold,
+						Text = title,
+						Font = Theme.Fonts.Medium,
+						TextSize = 15,
+						Size = UDim2.new(1, -width - 8, 1, 0),
+						AutomaticSize = Enum.AutomaticSize.None,
 					},
-					Container {
-						Size = UDim2.fromScale(1, 0),
-						[Children] = {
-							List {
-								FillDirection = Enum.FillDirection.Horizontal,
-								VerticalAlignment = Enum.VerticalAlignment.Center,
-								HorizontalFlex = Enum.UIFlexAlignment.Fill,
-							},
-							Container {
-								[Children] = {
-									Text {
-										RichText = true,
-										TextWrapped = true,
-										AutomaticSize = Enum.AutomaticSize.None,
-										Text = props.Data.Description,
-										TextSize = Theme.TextSize.Small,
-										Color = Theme.Colors.TextDimmed,
-										Position = UDim2.fromOffset(0, 22),
-										Size = Computed(function(use)
-											local absoluteSize = use(absoluteSize)
-
-											local size = getTextSize(
-												props.Data.Description,
-												Theme.TextSize.Small,
-												Theme.Fonts.Enums.Regular,
-												Vector2.new(absoluteSize.X, math.huge)
-											)
-
-											return UDim2.new(1, 0, 0, size.Y)
-										end),
-										[OnChange "AbsoluteSize"] = function(size)
-											absoluteSize:set(size)
-										end,
-									},
-								},
-							},
-							Hydrate(valueComponent) {
-								[Cleanup] = connections,
-								[Children] = {
-									New "UIFlexItem" {},
-								},
-							},
-						},
+					Fusion.Hydrate(control) {
+						AnchorPoint = Vector2.new(1, 0.5),
+						Position = UDim2.fromScale(1, 0.5),
 					},
 				},
 			},
+			if description then Panel.paragraph(description, 2, { Size = 14 }) else nil,
 		},
 	}
 end
 
-type Props = {
-	Closed: (() -> ())?,
-}
-
-return function(props: Props): DockWidgetPluginGui
-	local level = Value("Global")
+return function(props): DockWidgetPluginGui
+	local scope = Value("Global")
 	local bindings = {}
+
+	local function read(key)
+		local level = peek(scope)
+		local saved = Config:get(key, level, true)
+		if saved == nil then
+			saved = if level == "Global" then Config:getDefault(key) else Config:get(key, level)
+		end
+		return if key == "Port" then tostring(saved) else saved
+	end
+
+	local function update()
+		for key, value in bindings do
+			value:set(read(key))
+		end
+	end
+
+	local function bind(key)
+		local value = Value(read(key))
+		bindings[key] = value
+		local function commit(nextValue)
+			Config:set(key, nextValue, peek(scope))
+			value:set(read(key))
+		end
+		return value, commit
+	end
+
+	local function toggle(order, key, label, description)
+		local value, commit = bind(key)
+		return entry(
+			order,
+			label,
+			description,
+			Checkbox {
+				Name = key,
+				Value = value,
+				Changed = commit,
+			},
+			Theme.CompSizeY.Medium
+		)
+	end
+
+	local function input(order, key, width, filter)
+		local value, commit = bind(key)
+		local focused = Value(false)
+		local invalid = Value(false)
+		local box = Box {
+			Name = key,
+			Size = UDim2.fromOffset(width, 34),
+			AutomaticSize = Enum.AutomaticSize.None,
+			BorderColor = Computed(function(use)
+				if use(invalid) then
+					return use(colors.Error)
+				end
+				return if use(focused) then use(colors.Accent) else use(colors.Border)
+			end),
+			[Children] = Input {
+				Size = UDim2.fromScale(1, 1),
+				Text = value,
+				TextSize = 15,
+				ClearTextOnFocus = false,
+				PlaceholderText = tostring(Config:getDefault(key)),
+				Started = function()
+					focused:set(true)
+				end,
+				Changed = function(text)
+					if peek(focused) then
+						invalid:set(false)
+						value:set(filter(text))
+					end
+				end,
+				Finished = function(text)
+					focused:set(false)
+					text = filter(text)
+					if key == "Port" and text ~= "" and (tonumber(text) < 1 or tonumber(text) > 65535) then
+						invalid:set(true)
+						value:set(read(key))
+						return
+					end
+					invalid:set(false)
+					commit(if text == "" then Config:getDefault(key) else text)
+				end,
+				[Children] = Padding { Horizontal = 8 },
+			},
+		}
+		local note = if key == "Port"
+			then Computed(function(use)
+				use(scope)
+				return if use(invalid)
+					then "Use a port from 1 to 65535. The previous port is still active."
+					else "WSync checks this address first."
+			end)
+			else nil
+		return entry(order, key, note, box, width)
+	end
+
+	local logLevel, setLogLevel = bind("LogLevel")
+	local choices = {}
+	for i, level in levels do
+		local column = (i - 1) % 3
+		choices[i] = TextButton {
+			Name = level,
+			Text = level,
+			Size = UDim2.new(1 / 3, -4, 0, 32),
+			Position = UDim2.new(column / 3, column * 2, 0, ((i - 1) // 3) * 38),
+			Solid = Computed(function(use)
+				return use(logLevel) == level
+			end),
+			Activated = function()
+				setLogLevel(level)
+			end,
+		}
+	end
 
 	return Widget {
 		Name = "WSync - Settings",
 		OverrideEnabled = true,
-		MinimumSize = Vector2.new(350, 400),
+		MinimumSize = Vector2.new(300, 300),
+		FloatingSize = Vector2.new(354, 508),
 		Closed = props.Closed,
-		[Children] = {
-			Padding {
-				Right = 4,
+		[Children] = Panel.inspector({
+			heading("Project folders", 1),
+			Panel.paragraph(
+				"Add folders and set the default in the WSync desktop app under Settings → Project folders.",
+				2,
+				{ Size = 14 }
+			),
+			heading("Apply settings to", 3),
+			OptionSelector {
+				LayoutOrder = 4,
+				Options = scopes,
+				Size = UDim2.new(1, 0, 0, 36),
+				Selected = function(level)
+					scope:set(level)
+					update()
+				end,
 			},
-			ScrollingContainer {
-				ScrollBar = true,
-				[Children] = {
-					List {},
-					Padding {
-						Padding = Theme.WidgetPadding,
-					},
-					OptionSelector {
-						Options = LEVELS,
-						Selected = function(option)
-							level:set(option)
-
-							for setting, binding in bindings do
-								binding:set(default(Config:get(setting, option, true), Config:getDefault(setting)))
-							end
-						end,
-					},
-					ForPairs(SETTINGS_DATA, function(_, index, data)
-						return index,
-							Collapsible {
-								Title = `{index}. {data.Title}`,
-								-- Few enough settings now to show everything
-								Expanded = true,
-								Elements = ForValues(data.Settings, function(_, data)
-									local setting = data.Setting
-									local binding =
-										Value(default(Config:get(setting, peek(level)), Config:getDefault(setting)))
-
-									bindings[setting] = binding
-
-									return Entry {
-										Data = data,
-										Level = level,
-										Binding = binding,
-									}
-								end, cleanup),
-							}
-					end, cleanup),
-					Container {
-						Size = UDim2.fromScale(1, 0),
-						LayoutOrder = GlobalUtil.len(SETTINGS_DATA) + 1,
-						ZIndex = 0,
-						[Children] = {
-							TextButton {
-								AnchorPoint = Vector2.new(1, 0),
-								Position = UDim2.fromScale(1, 0),
-								Text = "Restore Defaults",
-								Activated = function()
-									for setting, binding in bindings do
-										binding:set(Config:getDefault(setting))
-									end
-
-									Config:restoreDefaults(peek(level))
-								end,
-							},
-						},
-					},
-				},
+			toggle(
+				5,
+				"AutoDiscover",
+				"Find local projects",
+				"Search ports 7978–7990 for this place after checking the address below."
+			),
+			input(6, "Host", 176, filterHost),
+			input(7, "Port", 96, filterPort),
+			toggle(8, "Https", "Use HTTPS", "Use a secure connection for the address above."),
+			heading("Output log level", 9),
+			Container {
+				LayoutOrder = 10,
+				Size = UDim2.new(1, 0, 0, 70),
+				AutomaticSize = Enum.AutomaticSize.None,
+				[Children] = choices,
 			},
-		},
+			TextButton {
+				LayoutOrder = 11,
+				Size = UDim2.new(1, 0, 0, 40),
+				Text = Computed(function(use)
+					return "Reset " .. string.lower(use(scope)) .. " settings"
+				end),
+				Activated = function()
+					Config:restoreDefaults(peek(scope))
+					update()
+				end,
+			},
+		}),
 	}
 end

@@ -10,6 +10,7 @@ mod broker;
 mod commands;
 mod daemon;
 mod error;
+mod folders;
 mod loopback;
 mod plugin_install;
 mod secrets;
@@ -39,6 +40,8 @@ pub(crate) struct AppState {
     /// keychain write and a file write racing would be a coin flip over which
     /// key the daemon eventually gets.
     pub(crate) secrets_lock: tokio::sync::Mutex<()>,
+    /// Orders folder changes and startup, including listener updates.
+    pub(crate) folder_lock: tokio::sync::Mutex<()>,
     /// Serializes plugin installs. Two clicks racing would have two temp files
     /// renaming over the same `WSync.rbxm` while Studio watches the directory.
     pub(crate) plugin_lock: tokio::sync::Mutex<()>,
@@ -94,6 +97,7 @@ pub fn run() {
                 paths,
                 state_lock,
                 secrets_lock: tokio::sync::Mutex::new(()),
+                folder_lock: tokio::sync::Mutex::new(()),
                 plugin_lock: tokio::sync::Mutex::new(()),
                 daemons: DaemonRegistry::new(Arc::new(app.handle().clone())),
                 broker,
@@ -127,7 +131,8 @@ pub fn run() {
             commands::secret_export_env,
             commands::projects_root_get,
             commands::projects_root_set,
-            commands::projects_root_clear,
+            commands::projects_root_remove,
+            commands::projects_root_default,
             commands::projects_root_reveal,
             commands::broker_status,
         ])
